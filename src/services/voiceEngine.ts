@@ -310,6 +310,34 @@ export function loadGuildSettings(
     .get(guildId) as GuildSettingsRecord | undefined;
 }
 
+export async function removeMemberTrust(
+  channel: VoiceChannel,
+  member: GuildMember
+): Promise<void> {
+  const overwrite = channel.permissionOverwrites.cache.get(member.id);
+  if (!overwrite) {
+    return;
+  }
+  await channel.permissionOverwrites.edit(member, {
+    ViewChannel: overwrite.deny.has(PermissionFlagsBits.ViewChannel) ? false : null,
+    Connect: overwrite.deny.has(PermissionFlagsBits.Connect) ? false : null
+  });
+}
+
+export async function removeMemberBlock(
+  channel: VoiceChannel,
+  member: GuildMember
+): Promise<void> {
+  const overwrite = channel.permissionOverwrites.cache.get(member.id);
+  if (!overwrite) {
+    return;
+  }
+  await channel.permissionOverwrites.edit(member, {
+    ViewChannel: overwrite.allow.has(PermissionFlagsBits.ViewChannel) ? true : null,
+    Connect: overwrite.allow.has(PermissionFlagsBits.Connect) ? true : null
+  });
+}
+
 export function loadActiveTempChannel(
   database: BetterSqlite3.Database,
   channelId: string,

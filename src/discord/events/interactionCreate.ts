@@ -29,6 +29,8 @@ import {
   applyChannelPrivacy,
   loadActiveTempChannel,
   loadGuildSettings,
+  removeMemberBlock,
+  removeMemberTrust,
   saveUserCreatorPreset,
   transferTempChannelOwnership,
   type ActiveTempChannelRecord,
@@ -217,6 +219,10 @@ async function handleButton(
   }
 
   const isClaim = action === 'claim';
+  const shouldDefer = action === 'claim' || action === 'chat' || action === 'delete';
+  if (shouldDefer) {
+    await interaction.deferReply({ ephemeral: true });
+  }
   const { context, error } = await resolveContext(interaction, database, undefined, isClaim);
   if (!context) {
     await sendError(interaction, t(getInteractionLocale(interaction, database), error ?? 'errorGeneric'));
@@ -267,8 +273,6 @@ async function handleButton(
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
-
   if (action === 'claim') {
     await transferTempChannelOwnership(
       database,
@@ -313,6 +317,7 @@ async function handleModal(
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const { context, error } = await resolveContext(interaction, database, channelId);
   if (!context) {
     await sendError(interaction, t(getInteractionLocale(interaction, database), error ?? 'errorGeneric'));
@@ -320,7 +325,6 @@ async function handleModal(
   }
 
   const { locale, channel, active, settings, member } = context;
-  await interaction.deferReply({ ephemeral: true });
 
   if (action === 'name') {
     const name = interaction.fields.getTextInputValue('channelName').trim();
@@ -369,6 +373,7 @@ async function handlePrivacySelection(
   interaction: StringSelectMenuInteraction,
   database: BotDatabase
 ): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
   const channelId = parseChannelId(interaction.customId);
   if (!channelId) {
     await sendError(interaction, t(getInteractionLocale(interaction, database), 'errorGeneric'));
@@ -387,7 +392,6 @@ async function handlePrivacySelection(
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
   await applyChannelPrivacy(context.channel, context.settings, privacy, () => {
     const changes: Partial<
       Pick<UserCreatorPresetRecord, 'is_locked' | 'is_hidden'>
@@ -411,6 +415,7 @@ async function handleRegionSelection(
   database: BotDatabase,
   engine: VoiceEngine
 ): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
   const channelId = parseChannelId(interaction.customId);
   if (!channelId) {
     await sendError(interaction, t(getInteractionLocale(interaction, database), 'errorGeneric'));
@@ -429,7 +434,6 @@ async function handleRegionSelection(
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
   await engine.withChannelMutation(context.channel.id, () =>
     context.channel.edit({ rtcRegion: region === 'automatic' ? null : region })
   );
@@ -456,6 +460,7 @@ async function handleUserSelection(
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const { context, error } = await resolveContext(interaction, database, channelId);
   if (!context) {
     await sendError(interaction, t(getInteractionLocale(interaction, database), error ?? 'errorGeneric'));
@@ -471,6 +476,10 @@ async function handleUserSelection(
     await sendError(interaction, localized(context.locale, 'selfTarget'));
     return;
   }
+  if (targetId === interaction.client.user?.id) {
+    await sendError(interaction, localized(context.locale, 'botTarget'));
+    return;
+  }
 
   const isInChannel = context.channel.members.has(targetId);
   if ((action === 'kick' || action === 'transfer') && !isInChannel) {
@@ -478,7 +487,6 @@ async function handleUserSelection(
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
   const target = await context.guild.members.fetch(targetId);
   if (action === 'transfer' && target.user.bot) {
     await sendError(interaction, localized(context.locale, 'targetNotAllowed'));
@@ -497,7 +505,7 @@ async function handleUserSelection(
       return;
     case 'untrust':
       await engine.withChannelMutation(context.channel.id, () =>
-        context.channel.permissionOverwrites.delete(target)
+        removeMemberTrust(context.channel, target)
       );
       await sendSuccess(interaction, localized(context.locale, 'untrustSaved'));
       return;
@@ -520,7 +528,7 @@ async function handleUserSelection(
       return;
     case 'unblock':
       await engine.withChannelMutation(context.channel.id, () =>
-        context.channel.permissionOverwrites.delete(target)
+        removeMemberBlock(context.channel, target)
       );
       await logGuildActivity(database, context.guild, 'memberUnblocked', {
         channelId: context.channel.id,

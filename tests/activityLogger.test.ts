@@ -2,6 +2,7 @@ import { ChannelType, type Guild } from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Logger } from '../src/core/logger';
 import { BotDatabase } from '../src/database/db';
+import { createDiscordClient } from '../src/discord/client';
 import { formatActivityLog, logGuildActivity } from '../src/services/activityLogger';
 
 describe('activity log formatting', () => {
@@ -30,6 +31,34 @@ describe('activity log formatting', () => {
 });
 
 describe('activity logger invalid-channel cleanup', () => {
+  it('disables mention parsing for activity log messages', async () => {
+    const database = new BotDatabase(':memory:');
+    try {
+      database.updateGuildConfiguration('guild-1', { log_channel_id: 'log-1' });
+      const send = vi.fn().mockResolvedValue(undefined);
+      const channel = { id: 'log-1', type: ChannelType.GuildText, send };
+      const guild = {
+        id: 'guild-1',
+        channels: { cache: new Map([['log-1', channel]]) }
+      } as unknown as Guild;
+
+      await logGuildActivity(
+        database,
+        guild,
+        'memberBlocked',
+        { channelId: 'voice-1', actorId: 'actor-1', memberId: 'member-1' }
+      );
+
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        content: expect.stringMatching(/^<@actor-1> blocked <@member-1> in <#voice-1> · <t:/),
+        allowedMentions: { parse: [] }
+      }));
+      expect(createDiscordClient().options.allowedMentions).toEqual({ parse: [] });
+    } finally {
+      database.close();
+    }
+  });
+
   it.each([10003, 50001, 50013])(
     'clears a configured log channel when Discord returns %i',
     async (code) => {

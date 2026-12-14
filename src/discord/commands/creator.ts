@@ -147,13 +147,6 @@ export async function executeCreatorCommand(
       default_name: t(locale, 'defaultTempName'),
       default_limit: defaultLimit
     });
-
-    await interaction.editReply({
-      content: t(locale, 'creatorAdded', {
-        creator: creatorChannel.name,
-        category: category.name ?? t(locale, 'channelNameCategory')
-      })
-    });
   } catch (error) {
     if (creatorChannelId) {
       database.raw
@@ -172,6 +165,35 @@ export async function executeCreatorCommand(
       }
     }
     log.error('Failed to add a join-to-create channel.', { guildId: guild.id, error });
-    await interaction.editReply({ content: t(locale, 'creatorAddFailed') });
+    try {
+      await interaction.editReply({ content: t(locale, 'creatorAddFailed') });
+    } catch (replyError) {
+      log.error('Failed to send the creator-channel failure response.', {
+        guildId: guild.id,
+        error: replyError
+      });
+    }
+    return;
+  }
+
+  const creatorChannel = createdChannels.find(
+    (channel) => channel.id === creatorChannelId
+  );
+  const category = creatorChannel?.parent;
+  try {
+    if (!creatorChannel) {
+      throw new Error('Creator channel setup completed without its voice channel.');
+    }
+    await interaction.editReply({
+      content: t(locale, 'creatorAdded', {
+        creator: creatorChannel.name,
+        category: category?.name ?? t(locale, 'channelNameCategory')
+      })
+    });
+  } catch (error) {
+    log.error('Creator channel setup completed, but its response could not be delivered.', {
+      guildId: guild.id,
+      error
+    });
   }
 }

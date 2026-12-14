@@ -136,5 +136,13 @@ describe('panel appearance persistence', () => {
     migrated.resetPanelAppearance('guild-legacy');
     expect(migrated.readPanelAppearance('guild-legacy')?.panel_color).toBeNull();
     migrated.close();
+
+    const reopened = new BotDatabase(databasePath);
+    expect(reopened.readPanelAppearance('guild-legacy')?.panel_color).toBeNull();
+    expect(
+      (reopened.raw.pragma('table_info(guild_settings)') as Array<{ name: string }>)
+        .filter(({ name }) => name === 'panel_title')
+    ).toHaveLength(1);
+    reopened.close();
   });
 });

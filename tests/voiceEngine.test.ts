@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChannelType, type Guild, type VoiceChannel, type VoiceState } from 'discord.js';
+import {
+  ChannelType,
+  PermissionFlagsBits,
+  type Guild,
+  type GuildMember,
+  type VoiceChannel,
+  type VoiceState
+} from 'discord.js';
 import { BotDatabase } from '../src/database/db';
 import { Logger } from '../src/core/logger';
 import {
@@ -7,6 +14,8 @@ import {
   ChannelDeletionLocks,
   formatChannelName,
   loadUserCreatorPreset,
+  removeMemberBlock,
+  removeMemberTrust,
   shouldDeleteEmptyChannel,
   transferTempChannelOwnership,
   VoiceEngine,
@@ -21,6 +30,33 @@ afterEach(() => {
 });
 
 describe('voice engine helpers', () => {
+  it('removes trust without clearing blocks and removes blocks without clearing trust', async () => {
+    const member = { id: 'member-1' } as GuildMember;
+    const overwrite = {
+      allow: { has: (permission: bigint) => permission === PermissionFlagsBits.Connect },
+      deny: { has: (permission: bigint) => permission === PermissionFlagsBits.ViewChannel }
+    };
+    const edit = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      permissionOverwrites: {
+        cache: new Map([['member-1', overwrite]]),
+        edit
+      }
+    } as unknown as VoiceChannel;
+
+    await removeMemberTrust(channel, member);
+    expect(edit).toHaveBeenLastCalledWith(member, {
+      ViewChannel: false,
+      Connect: null
+    });
+
+    await removeMemberBlock(channel, member);
+    expect(edit).toHaveBeenLastCalledWith(member, {
+      ViewChannel: null,
+      Connect: true
+    });
+  });
+
   it('formats all supported default channel name placeholders', () => {
     expect(
       formatChannelName("{user}-{username}-{tag}-{count}", {

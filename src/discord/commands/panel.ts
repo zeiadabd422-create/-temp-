@@ -147,9 +147,9 @@ export async function executePanelCommand(
     database.resetPanelAppearance(guild.id);
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const refreshed = await refreshInterfacePanel(guild, database);
-  await interaction.reply({
-    content: t(locale, refreshed ? 'panelUpdated' : 'panelSavedNoMessage'),
-    ephemeral: true
+  await interaction.editReply({
+    content: t(locale, refreshed ? 'panelUpdated' : 'panelSavedNoMessage')
   });
 }

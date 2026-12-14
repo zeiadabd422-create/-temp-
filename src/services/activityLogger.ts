@@ -118,13 +118,14 @@ export async function logGuildActivity(
   }
 
   try {
-    await channel.send(
-      formatActivityLog(
+    await channel.send({
+      content: formatActivityLog(
         settings.default_locale === 'ar' ? 'ar' : 'en',
         event,
         details
-      )
-    );
+      ),
+      allowedMentions: { parse: [] }
+    });
   } catch (error) {
     if (isUnavailableLogChannelError(error)) {
       clearLogChannel(database, guild.id, settings.log_channel_id);

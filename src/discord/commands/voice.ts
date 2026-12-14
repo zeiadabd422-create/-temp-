@@ -20,6 +20,8 @@ import {
   applyChannelPrivacy,
   loadActiveTempChannel,
   loadGuildSettings,
+  removeMemberBlock,
+  removeMemberTrust,
   saveUserCreatorPreset,
   transferTempChannelOwnership,
   VoiceEngine,
@@ -222,7 +224,11 @@ async function replyError(
   locale: Locale,
   key: TranslationKey
 ): Promise<void> {
-  await interaction.reply({ content: t(locale, key), ephemeral: true });
+  if (interaction.deferred) {
+    await interaction.editReply({ content: t(locale, key) });
+  } else {
+    await interaction.reply({ content: t(locale, key), ephemeral: true });
+  }
 }
 
 export async function executeVoiceCommand(
@@ -241,6 +247,7 @@ export async function executeVoiceCommand(
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const { context, error } = await resolveVoiceContext(interaction, database, action);
   if (!context) {
     await replyError(interaction, requestedLocale, error ?? 'errorGeneric');
@@ -296,6 +303,10 @@ export async function executeVoiceCommand(
       await replyError(interaction, locale, 'selfTarget');
       return;
     }
+    if (targetUser.id === interaction.client.user?.id) {
+      await replyError(interaction, locale, 'botTarget');
+      return;
+    }
     target =
       guild.members.cache.get(targetUser.id) ??
       (await guild.members.fetch(targetUser.id));
@@ -308,8 +319,6 @@ export async function executeVoiceCommand(
       return;
     }
   }
-
-  await interaction.deferReply({ ephemeral: true });
 
   if (action === 'name' && name) {
     const renamed = await engine.renameTemporaryChannel(channel, name, () => {
@@ -375,9 +384,7 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'untrust' && target) {
-    await engine.withChannelMutation(channel.id, () =>
-      channel.permissionOverwrites.delete(target)
-    );
+    await engine.withChannelMutation(channel.id, () => removeMemberTrust(channel, target));
     await interaction.editReply({ content: t(locale, 'untrustSaved') });
     return;
   }
@@ -397,9 +404,7 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'unblock' && target) {
-    await engine.withChannelMutation(channel.id, () =>
-      channel.permissionOverwrites.delete(target)
-    );
+    await engine.withChannelMutation(channel.id, () => removeMemberBlock(channel, target));
     await logGuildActivity(database, guild, 'memberUnblocked', {
       channelId: channel.id,
       actorId: member.id,

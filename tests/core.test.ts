@@ -113,6 +113,9 @@ describe('SQLite persistence', () => {
       )
       .run('guild-123', 'ar', '2024-01-02T03:04:05.000Z');
     expect(firstConnection.raw.pragma('journal_mode', { simple: true })).toBe('wal');
+    expect(firstConnection.raw.pragma('busy_timeout', { simple: true })).toBe(5000);
+    expect(firstConnection.raw.pragma('synchronous', { simple: true })).toBe(1);
+    expect(firstConnection.raw.pragma('foreign_keys', { simple: true })).toBe(1);
     firstConnection.close();
 
     const reopenedConnection = new BotDatabase(databasePath);

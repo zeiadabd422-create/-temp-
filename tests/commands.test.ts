@@ -1,5 +1,6 @@
 import { PermissionFlagsBits, type ChatInputCommandInteraction } from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
+import { Logger } from '../src/core/logger';
 import {
   getVoicePresetLimit,
   isValidVoiceLimit,
@@ -15,7 +16,8 @@ import {
   validateAccessRole,
   validateCreatorDefaults
 } from '../src/discord/commands/settings';
-import { voiceCommand } from '../src/discord/commands/voice';
+import { executeVoiceCommand, voiceCommand } from '../src/discord/commands/voice';
+import { VoiceEngine } from '../src/services/voiceEngine';
 
 describe('slash command definitions', () => {
   it('exposes all required voice actions and quick presets', () => {
@@ -86,6 +88,74 @@ describe('voice command validation', () => {
     expect(getVoicePresetLimit('other')).toBeUndefined();
     expect(isVoiceRegion('us-east')).toBe(true);
     expect(isVoiceRegion('not-a-region')).toBe(false);
+  });
+
+  it('rejects the bot itself as a moderation target', async () => {
+    const database = new BotDatabase(':memory:');
+    try {
+      database.raw
+        .prepare(
+          `INSERT INTO guild_settings (guild_id, updated_at_utc)
+           VALUES ('guild-1', '2026-01-01T00:00:00.000Z')`
+        )
+        .run();
+      database.raw
+        .prepare(
+          `INSERT INTO active_temp_channels
+            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+           VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+        )
+        .run();
+
+      const owner = { id: 'owner-1', voice: { channelId: 'temp-1' } };
+      const channel = {
+        id: 'temp-1',
+        type: 2,
+        members: new Map(),
+        permissionOverwrites: { edit: vi.fn(), delete: vi.fn() }
+      };
+      const fetchMember = vi.fn();
+      const guild = {
+        id: 'guild-1',
+        members: {
+          cache: new Map([['owner-1', owner]]),
+          fetch: fetchMember
+        },
+        channels: { cache: new Map([['temp-1', channel]]) }
+      };
+      let deferred = false;
+      const editReply = vi.fn();
+      const interaction = {
+        guild,
+        user: { id: 'owner-1' },
+        client: { user: { id: 'bot-1' } },
+        options: {
+          getSubcommand: () => 'block',
+          getUser: () => ({ id: 'bot-1' })
+        },
+        get deferred() {
+          return deferred;
+        },
+        deferReply: vi.fn(async () => {
+          deferred = true;
+        }),
+        editReply
+      } as unknown as ChatInputCommandInteraction;
+
+      await executeVoiceCommand(
+        interaction,
+        database,
+        new VoiceEngine(database, new Logger('error', () => undefined))
+      );
+
+      expect(editReply).toHaveBeenCalledWith({
+        content: 'The bot cannot be targeted for this action.'
+      });
+      expect(fetchMember).not.toHaveBeenCalled();
+      expect(channel.permissionOverwrites.edit).not.toHaveBeenCalled();
+    } finally {
+      database.close();
+    }
   });
 });
 

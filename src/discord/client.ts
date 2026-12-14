@@ -2,6 +2,7 @@ import { Client, GatewayIntentBits } from 'discord.js';
 
 export function createDiscordClient(): Client {
   return new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates]
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+    allowedMentions: { parse: [] }
   });
 }

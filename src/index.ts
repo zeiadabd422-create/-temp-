@@ -7,6 +7,53 @@ import { registerChannelLifecycle } from './discord/events/channelLifecycle';
 import { registerVoiceStateUpdate } from './discord/events/voiceStateUpdate';
 import { VoiceEngine } from './services/voiceEngine';
 
+export function createShutdownHandler(
+  client: ReturnType<typeof createDiscordClient>,
+  database: BotDatabase,
+  stopHandlers: Array<() => void>,
+  log: Logger
+): () => void {
+  let isShutdown = false;
+  return () => {
+    if (isShutdown) {
+      return;
+    }
+    isShutdown = true;
+
+    for (const stopHandler of stopHandlers) {
+      try {
+        stopHandler();
+      } catch (error) {
+        log.error('Failed to stop an application handler during shutdown.', { error });
+      }
+    }
+    try {
+      client.destroy();
+    } catch (error) {
+      log.error('Failed to destroy the Discord client during shutdown.', { error });
+    }
+    try {
+      database.close();
+    } catch (error) {
+      log.error('Failed to close SQLite during shutdown.', { error });
+    }
+  };
+}
+
+export function registerUnhandledRejectionHandler(
+  log: Logger,
+  processTarget: NodeJS.Process = process
+): () => void {
+  const onUnhandledRejection = (reason: unknown, promise: Promise<unknown>): void => {
+    log.error('Unhandled promise rejection.', {
+      reason,
+      promiseType: promise.constructor.name
+    });
+  };
+  processTarget.on('unhandledRejection', onUnhandledRejection);
+  return () => processTarget.off('unhandledRejection', onUnhandledRejection);
+}
+
 export async function start(): Promise<void> {
   const env = loadEnv();
   const logger = new Logger(env.logLevel);
@@ -31,25 +78,26 @@ export async function start(): Promise<void> {
     logger.error('Discord client encountered an error.', { error });
   });
 
-  let isShutdown = false;
-  const shutdown = (): void => {
-    if (isShutdown) {
-      return;
-    }
-    isShutdown = true;
-    stopVoiceStateUpdates();
-    stopChannelLifecycle();
-    client.destroy();
-    database.close();
+  const stopUnhandledRejectionHandler = registerUnhandledRejectionHandler(logger);
+  const shutdown = createShutdownHandler(
+    client,
+    database,
+    [stopVoiceStateUpdates, stopChannelLifecycle],
+    logger
+  );
+  const handleSignal = (): void => {
+    shutdown();
+    stopUnhandledRejectionHandler();
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', handleSignal);
+  process.once('SIGTERM', handleSignal);
 
   try {
     await client.login(env.discordToken);
   } catch (error) {
-    process.off('SIGINT', shutdown);
-    process.off('SIGTERM', shutdown);
+    process.off('SIGINT', handleSignal);
+    process.off('SIGTERM', handleSignal);
+    stopUnhandledRejectionHandler();
     shutdown();
     throw error;
   }

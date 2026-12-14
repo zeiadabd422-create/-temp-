@@ -57,6 +57,7 @@
   "invalidLimit": "Enter a whole number from 0 to 99.",
   "invalidName": "Enter a channel name between 1 and 100 characters.",
   "selfTarget": "You cannot choose yourself for this action.",
+  "botTarget": "The bot cannot be targeted for this action.",
   "targetNotAllowed": "A bot cannot become the channel owner.",
   "targetNotInChannel": "That member is not currently in your voice channel.",
   "actionDone": "Done.",

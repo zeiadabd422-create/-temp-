@@ -226,7 +226,12 @@ export async function executeSettingsCommand(
     }
     database.updateGuildConfiguration(guild.id, changes);
     if (changes.default_locale !== undefined) {
+      await interaction.deferReply({ ephemeral: true });
       await refreshInterfacePanel(guild, database);
+      await interaction.editReply({
+        content: t(changes.default_locale ?? locale, 'settingsUpdated')
+      });
+      return;
     }
     await reply(interaction, changes.default_locale ?? locale, 'settingsUpdated');
     return;

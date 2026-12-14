@@ -109,10 +109,14 @@ export class BotDatabase {
 
     this.connection = new BetterSqlite3(databasePath);
     this.connection.pragma('journal_mode = WAL');
+    this.connection.pragma('busy_timeout = 5000');
+    this.connection.pragma('synchronous = NORMAL');
     this.connection.pragma('foreign_keys = ON');
-    this.connection.exec(schema);
-    this.migrateGuildSettings();
-    this.migrateCreatorChannels();
+    this.connection.transaction(() => {
+      this.connection.exec(schema);
+      this.migrateGuildSettings();
+      this.migrateCreatorChannels();
+    })();
   }
 
   get raw(): BetterSqlite3.Database {

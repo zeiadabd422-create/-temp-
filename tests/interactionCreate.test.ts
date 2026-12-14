@@ -6,7 +6,8 @@ import {
   type Client,
   type Guild,
   type GuildMember,
-  type VoiceChannel
+  type VoiceChannel,
+  type UserSelectMenuInteraction
 } from 'discord.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '../src/core/logger';
@@ -112,5 +113,78 @@ describe('chat control button', () => {
         .prepare('SELECT voice_chat_interface_enabled FROM guild_settings WHERE guild_id = ?')
         .get('guild-1')
     ).toEqual({ voice_chat_interface_enabled: 0 });
+  });
+
+  describe('user selection safety', () => {
+    it('rejects selecting the bot itself before fetching or changing permissions', async () => {
+      database = new BotDatabase(':memory:');
+      database.raw
+        .prepare(
+          `INSERT INTO guild_settings (guild_id, updated_at_utc)
+           VALUES ('guild-1', '2026-01-01T00:00:00.000Z')`
+        )
+        .run();
+      database.raw
+        .prepare(
+          `INSERT INTO active_temp_channels
+            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+           VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+        )
+        .run();
+
+      const owner = { id: 'owner-1', voice: { channelId: 'temp-1' } };
+      const fetchMember = vi.fn();
+      const channel = {
+        id: 'temp-1',
+        type: ChannelType.GuildVoice,
+        members: new Map(),
+        permissionOverwrites: { edit: vi.fn(), delete: vi.fn() }
+      };
+      const guild = {
+        id: 'guild-1',
+        members: { cache: new Map([['owner-1', owner]]), fetch: fetchMember },
+        channels: { cache: new Map([['temp-1', channel]]) }
+      } as unknown as Guild;
+      const client = Object.assign(new EventEmitter(), { user: { id: 'bot-1' } }) as Client;
+      const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+      registerInteractionCreate(client, database, engine, new Logger('error', () => undefined));
+
+      let deferred = false;
+      const editReply = vi.fn(async () => ({}));
+      const interaction = {
+        id: 'interaction-2',
+        guildId: 'guild-1',
+        guild,
+        client,
+        user: { id: 'owner-1' },
+        customId: 'tv:block:temp-1',
+        values: ['bot-1'],
+        get deferred() {
+          return deferred;
+        },
+        replied: false,
+        isChatInputCommand: () => false,
+        isButton: () => false,
+        isModalSubmit: () => false,
+        isStringSelectMenu: () => false,
+        isUserSelectMenu: () => true,
+        isRepliable: () => true,
+        deferReply: vi.fn(async () => {
+          deferred = true;
+        }),
+        editReply
+      } as unknown as UserSelectMenuInteraction;
+
+      client.emit(Events.InteractionCreate, interaction);
+      await vi.waitFor(() =>
+        expect(editReply).toHaveBeenCalledWith({
+          content: 'The bot cannot be targeted for this action.',
+          components: []
+        })
+      );
+
+      expect(fetchMember).not.toHaveBeenCalled();
+      expect(channel.permissionOverwrites.edit).not.toHaveBeenCalled();
+    });
   });
 });

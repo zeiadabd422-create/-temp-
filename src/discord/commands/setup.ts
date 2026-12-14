@@ -160,13 +160,6 @@ export async function executeSetupCommand(
     database.raw
       .prepare('UPDATE creator_channels SET interface_message_id = ? WHERE channel_id = ?')
       .run(interfaceMessage.id, creatorChannel.id);
-    await interaction.editReply({
-      content: t(locale, 'setupSuccess', {
-        category: category.name,
-        creator: creatorChannel.name,
-        interface: interfaceChannel.name
-      })
-    });
   } catch (error) {
     if (creatorChannelId) {
       database.raw
@@ -187,6 +180,43 @@ export async function executeSetupCommand(
     }
 
     log.error('Temporary voice setup failed.', { guildId: guild.id, error });
-    await interaction.editReply({ content: t(locale, 'setupFailed') });
+    try {
+      await interaction.editReply({ content: t(locale, 'setupFailed') });
+    } catch (replyError) {
+      log.error('Failed to send the setup failure response.', {
+        guildId: guild.id,
+        error: replyError
+      });
+    }
+    return;
+  }
+
+  try {
+    const category = createdChannels.find(
+      (channel) => channel.type === ChannelType.GuildCategory
+    );
+    const creatorChannel = createdChannels.find(
+      (channel) => channel.id === creatorChannelId
+    );
+    const interfaceChannel = createdChannels.find(
+      (channel) =>
+        channel.type === ChannelType.GuildText &&
+        channel.id !== creatorChannelId
+    );
+    if (!category || !creatorChannel || !interfaceChannel) {
+      throw new Error('Setup completed without all expected channels.');
+    }
+    await interaction.editReply({
+      content: t(locale, 'setupSuccess', {
+        category: category.name,
+        creator: creatorChannel.name,
+        interface: interfaceChannel.name
+      })
+    });
+  } catch (error) {
+    log.error('Temporary voice setup completed, but its response could not be delivered.', {
+      guildId: guild.id,
+      error
+    });
   }
 }
