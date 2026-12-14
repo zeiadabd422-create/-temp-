@@ -28,6 +28,20 @@ describe('voice engine helpers', () => {
 
   it('loads a saved preset only for its matching creator channel', () => {
     database = new BotDatabase(':memory:');
+    database.createCreatorChannel({
+      channel_id: 'creator-1',
+      guild_id: 'guild-1',
+      category_id: 'category-1',
+      default_name: 'Games {user}',
+      default_limit: 4
+    });
+    database.createCreatorChannel({
+      channel_id: 'creator-2',
+      guild_id: 'guild-1',
+      category_id: 'category-2',
+      default_name: 'Music {user}',
+      default_limit: 8
+    });
     const insertPreset = database.raw.prepare(
       `INSERT INTO user_creator_presets
         (user_id, guild_id, creator_channel_id, channel_name, user_limit,
@@ -44,6 +58,18 @@ describe('voice engine helpers', () => {
     expect(loadUserCreatorPreset(database.raw, 'user-1', 'guild-1', 'creator-2')).toMatchObject({
       channel_name: 'Music',
       user_limit: 2
+    });
+    expect(
+      database.raw
+        .prepare(
+          `SELECT category_id, default_name, default_limit
+           FROM creator_channels WHERE channel_id = ?`
+        )
+        .get('creator-1')
+    ).toEqual({
+      category_id: 'category-1',
+      default_name: 'Games {user}',
+      default_limit: 4
     });
   });
 

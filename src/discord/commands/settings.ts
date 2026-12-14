@@ -1,4 +1,5 @@
 import {
+  ChannelType,
   PermissionFlagsBits,
   SlashCommandBuilder,
   type ChatInputCommandInteraction
@@ -77,10 +78,21 @@ export const settingsCommand = new SlashCommandBuilder()
           .setName('access_role')
           .setDescription(t('en', 'settingsAccessRoleOption'))
       )
+      .addChannelOption((option) =>
+        option
+          .setName('log_channel')
+          .setDescription(t('en', 'settingsLogChannelOption'))
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+      )
       .addBooleanOption((option) =>
         option
           .setName('clear_access_role')
           .setDescription(t('en', 'settingsClearRoleOption'))
+      )
+      .addBooleanOption((option) =>
+        option
+          .setName('clear_log_channel')
+          .setDescription(t('en', 'settingsClearLogChannelOption'))
       )
   )
   .addSubcommand((subcommand) =>
@@ -135,9 +147,23 @@ export async function executeSettingsCommand(
 
   if (interaction.options.getSubcommand() === 'guild') {
     const accessRole = interaction.options.getRole('access_role');
+    const logChannel = interaction.options.getChannel('log_channel');
     const clearAccessRole = interaction.options.getBoolean('clear_access_role') === true;
-    if (accessRole && clearAccessRole) {
+    const clearLogChannel = interaction.options.getBoolean('clear_log_channel') === true;
+    if ((accessRole && clearAccessRole) || (logChannel && clearLogChannel)) {
+      if (logChannel && clearLogChannel) {
+        await reply(interaction, locale, 'settingsLogChannelConflict');
+        return;
+      }
       await reply(interaction, locale, 'settingsRoleConflict');
+      return;
+    }
+    if (
+      logChannel &&
+      logChannel.type !== ChannelType.GuildText &&
+      logChannel.type !== ChannelType.GuildAnnouncement
+    ) {
+      await reply(interaction, locale, 'settingsLogChannelInvalid');
       return;
     }
 
@@ -166,6 +192,11 @@ export async function executeSettingsCommand(
       changes.access_role_id = accessRole.id;
     } else if (clearAccessRole) {
       changes.access_role_id = null;
+    }
+    if (logChannel) {
+      changes.log_channel_id = logChannel.id;
+    } else if (clearLogChannel) {
+      changes.log_channel_id = null;
     }
 
     if (Object.keys(changes).length === 0) {

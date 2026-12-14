@@ -1,0 +1,111 @@
+import {
+  ChannelType,
+  type Guild,
+  type GuildBasedChannel,
+  type NewsChannel,
+  type TextChannel
+} from 'discord.js';
+import { relativeTimestamp } from '../core/time';
+import { t, type Locale, type TranslationKey } from '../core/i18n';
+import { Logger, logger as defaultLogger } from '../core/logger';
+import { BotDatabase } from '../database/db';
+
+export type ActivityEvent =
+  | 'channelCreated'
+  | 'channelDeletedEmpty'
+  | 'channelDeletedManual'
+  | 'memberKicked'
+  | 'memberBlocked'
+  | 'memberUnblocked'
+  | 'ownershipClaimed'
+  | 'ownershipTransferred';
+
+export interface ActivityDetails {
+  channelId: string;
+  actorId?: string;
+  memberId?: string;
+  ownerId?: string;
+}
+
+const eventKeys: Record<ActivityEvent, TranslationKey> = {
+  channelCreated: 'activityChannelCreated',
+  channelDeletedEmpty: 'activityChannelDeletedEmpty',
+  channelDeletedManual: 'activityChannelDeletedManual',
+  memberKicked: 'activityMemberKicked',
+  memberBlocked: 'activityMemberBlocked',
+  memberUnblocked: 'activityMemberUnblocked',
+  ownershipClaimed: 'activityOwnershipClaimed',
+  ownershipTransferred: 'activityOwnershipTransferred'
+};
+
+export function formatActivityLog(
+  locale: Locale,
+  event: ActivityEvent,
+  details: ActivityDetails,
+  occurredAt: Date = new Date()
+): string {
+  return t(locale, eventKeys[event], {
+    channel: details.channelId,
+    actor: details.actorId ?? '',
+    member: details.memberId ?? '',
+    owner: details.ownerId ?? '',
+    timestamp: relativeTimestamp(occurredAt)
+  });
+}
+
+function isSupportedLogChannel(
+  channel: GuildBasedChannel | null | undefined
+): channel is TextChannel | NewsChannel {
+  return channel?.type === ChannelType.GuildText ||
+    channel?.type === ChannelType.GuildAnnouncement;
+}
+
+export async function logGuildActivity(
+  database: BotDatabase,
+  guild: Guild,
+  event: ActivityEvent,
+  details: ActivityDetails,
+  log: Logger = defaultLogger
+): Promise<void> {
+  const settings = database.raw
+    .prepare('SELECT default_locale, log_channel_id FROM guild_settings WHERE guild_id = ?')
+    .get(guild.id) as { default_locale: string; log_channel_id: string | null } | undefined;
+  if (!settings?.log_channel_id) {
+    return;
+  }
+
+  const cachedChannel = guild.channels.cache.get(settings.log_channel_id);
+  let channel: GuildBasedChannel | null | undefined = cachedChannel;
+  if (!channel) {
+    try {
+      channel = await guild.channels.fetch(settings.log_channel_id);
+    } catch (error) {
+      log.warn('Could not resolve the configured activity log channel.', {
+        guildId: guild.id,
+        channelId: settings.log_channel_id,
+        error
+      });
+      return;
+    }
+  }
+
+  if (!isSupportedLogChannel(channel)) {
+    return;
+  }
+
+  try {
+    await channel.send(
+      formatActivityLog(
+        settings.default_locale === 'ar' ? 'ar' : 'en',
+        event,
+        details
+      )
+    );
+  } catch (error) {
+    log.warn('Could not send an activity log entry.', {
+      guildId: guild.id,
+      channelId: settings.log_channel_id,
+      error
+    });
+  }
+}

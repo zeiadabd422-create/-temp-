@@ -12,6 +12,7 @@ import type BetterSqlite3 from 'better-sqlite3';
 import { BotDatabase } from '../database/db';
 import { Logger, logger as defaultLogger } from '../core/logger';
 import { createInterfacePanel } from '../discord/components/interfacePanel';
+import { logGuildActivity } from './activityLogger';
 
 export interface GuildSettingsRecord {
   guild_id: string;
@@ -26,6 +27,7 @@ export interface GuildSettingsRecord {
   recover_owner_settings: number;
   allow_rename: number;
   voice_chat_interface_enabled: number;
+  log_channel_id: string | null;
   updated_at_utc: string;
 }
 
@@ -336,7 +338,11 @@ export class VoiceEngine {
     }
   }
 
-  async deleteTempChannel(channel: VoiceChannel, requireEmpty = false): Promise<boolean> {
+  async deleteTempChannel(
+    channel: VoiceChannel,
+    requireEmpty = false,
+    actorId?: string
+  ): Promise<boolean> {
     return this.deletionLocks.run(channel.id, async () => {
       const activeChannel = loadActiveTempChannel(
         this.database.raw,
@@ -363,6 +369,17 @@ export class VoiceEngine {
       }
 
       this.removeActiveRecord(channel.id);
+      if (requireEmpty) {
+        await logGuildActivity(this.database, channel.guild, 'channelDeletedEmpty', {
+          channelId: channel.id,
+          ownerId: activeChannel.owner_id
+        }, this.log);
+      } else if (actorId) {
+        await logGuildActivity(this.database, channel.guild, 'channelDeletedManual', {
+          channelId: channel.id,
+          actorId
+        }, this.log);
+      }
       return true;
     });
   }
@@ -444,6 +461,10 @@ export class VoiceEngine {
       }
 
       this.removeActiveRecord(channelId);
+      await logGuildActivity(this.database, guild, 'channelDeletedEmpty', {
+        channelId,
+        ownerId: tracked.owner_id
+      }, this.log);
       this.log.info('Deleted empty temporary voice channel.', { channelId, guildId: guild.id });
       return true;
     });
@@ -565,6 +586,10 @@ export class VoiceEngine {
         guildId: creatorChannel.guild.id,
         ownerId: member.id
       });
+      await logGuildActivity(this.database, creatorChannel.guild, 'channelCreated', {
+        channelId: channel.id,
+        ownerId: member.id
+      }, this.log);
     } catch (error) {
       if (channel) {
         this.removeActiveRecord(channel.id);
@@ -678,7 +703,8 @@ export async function transferTempChannelOwnership(
   database: BotDatabase,
   channel: VoiceChannel,
   oldOwnerId: string,
-  newOwnerId: string
+  newOwnerId: string,
+  event: 'ownershipClaimed' | 'ownershipTransferred' = 'ownershipTransferred'
 ): Promise<void> {
   await revokeOwnerPermissions(channel, oldOwnerId);
   try {
@@ -691,6 +717,12 @@ export async function transferTempChannelOwnership(
     if (result.changes !== 1) {
       throw new Error('Temporary channel ownership changed concurrently.');
     }
+    await logGuildActivity(database, channel.guild, event, {
+      channelId: channel.id,
+      actorId: event === 'ownershipClaimed' ? newOwnerId : oldOwnerId,
+      memberId: event === 'ownershipTransferred' ? newOwnerId : undefined,
+      ownerId: event === 'ownershipClaimed' ? oldOwnerId : undefined
+    });
   } catch (error) {
     await revokeOwnerPermissions(channel, newOwnerId);
     await grantOwnerPermissions(channel, oldOwnerId);

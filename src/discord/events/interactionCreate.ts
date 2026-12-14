@@ -21,6 +21,7 @@ import { Logger, logger as defaultLogger } from '../../core/logger';
 import { BotDatabase } from '../../database/db';
 import { createPrivacySelect, createRegionSelect, createUserSelect } from '../components/interfacePanel';
 import { executePanelCommand } from '../commands/panel';
+import { executeCreatorCommand } from '../commands/creator';
 import { executeSettingsCommand } from '../commands/settings';
 import { executeSetupCommand } from '../commands/setup';
 import { executeVoiceCommand } from '../commands/voice';
@@ -35,6 +36,7 @@ import {
   type UserCreatorPresetRecord,
   VoiceEngine
 } from '../../services/voiceEngine';
+import { logGuildActivity } from '../../services/activityLogger';
 
 type GuildComponentInteraction =
   | ButtonInteraction
@@ -272,7 +274,8 @@ async function handleButton(
       database,
       channel,
       context.active.owner_id,
-      context.member.id
+      context.member.id,
+      'ownershipClaimed'
     );
     await sendSuccess(interaction, localized(locale, 'ownerClaimed'));
     return;
@@ -293,7 +296,7 @@ async function handleButton(
   }
 
   if (action === 'delete') {
-    const deleted = await engine.deleteTempChannel(channel);
+    const deleted = await engine.deleteTempChannel(channel, false, context.member.id);
     if (!deleted) {
       throw new Error('The temporary channel could not be deleted.');
     }
@@ -495,14 +498,29 @@ async function handleUserSelection(
       if (target.voice.channelId === context.channel.id) {
         await target.voice.setChannel(null, 'Blocked from temporary voice channel');
       }
+      await logGuildActivity(database, context.guild, 'memberBlocked', {
+        channelId: context.channel.id,
+        actorId: context.member.id,
+        memberId: target.id
+      });
       await sendSuccess(interaction, localized(context.locale, 'blockSaved'));
       return;
     case 'unblock':
       await context.channel.permissionOverwrites.delete(target);
+      await logGuildActivity(database, context.guild, 'memberUnblocked', {
+        channelId: context.channel.id,
+        actorId: context.member.id,
+        memberId: target.id
+      });
       await sendSuccess(interaction, localized(context.locale, 'unblockSaved'));
       return;
     case 'kick':
       await target.voice.setChannel(null, 'Kicked from temporary voice channel');
+      await logGuildActivity(database, context.guild, 'memberKicked', {
+        channelId: context.channel.id,
+        actorId: context.member.id,
+        memberId: target.id
+      });
       await sendSuccess(interaction, localized(context.locale, 'kicked'));
       return;
     case 'transfer':
@@ -534,6 +552,8 @@ async function dispatchInteraction(
       await executeVoiceCommand(interaction, database, engine);
     } else if (interaction.commandName === 'settings') {
       await executeSettingsCommand(interaction, database);
+    } else if (interaction.commandName === 'creator') {
+      await executeCreatorCommand(interaction, database, log);
     } else {
       await interaction.reply({
         content: t(getInteractionLocale(interaction, database), 'errorGeneric'),

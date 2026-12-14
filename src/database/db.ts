@@ -21,11 +21,20 @@ export interface GuildConfigurationChanges {
   recover_owner_settings?: boolean;
   sync_category_perms?: boolean;
   access_role_id?: string | null;
+  log_channel_id?: string | null;
 }
 
 export interface CreatorDefaultsChanges {
   default_name?: string;
   default_limit?: number;
+}
+
+export interface NewCreatorChannel {
+  channel_id: string;
+  guild_id: string;
+  category_id: string | null;
+  default_name: string;
+  default_limit: number;
 }
 
 const schema = `
@@ -42,6 +51,7 @@ const schema = `
     recover_owner_settings INTEGER NOT NULL DEFAULT 1,
     allow_rename INTEGER NOT NULL DEFAULT 1,
     voice_chat_interface_enabled INTEGER NOT NULL DEFAULT 1,
+    log_channel_id TEXT,
     updated_at_utc TEXT NOT NULL
   );
 
@@ -202,7 +212,8 @@ export class BotDatabase {
         changes.sync_category_perms === undefined
           ? undefined
           : Number(changes.sync_category_perms),
-      access_role_id: changes.access_role_id
+      access_role_id: changes.access_role_id,
+      log_channel_id: changes.log_channel_id
     };
     const updates = Object.entries(columns).filter(([, value]) => value !== undefined);
     if (updates.length === 0) {
@@ -224,6 +235,30 @@ export class BotDatabase {
          WHERE guild_id = ?`
       )
       .run(...updates.map(([, value]) => value), now, guildId);
+  }
+
+  createCreatorChannel(creator: NewCreatorChannel): void {
+    if (!isValidVoiceLimit(creator.default_limit)) {
+      throw new Error('Default voice channel limit must be an integer from 0 to 99.');
+    }
+    if (normalizeVoiceName(creator.default_name) === undefined) {
+      throw new Error('Default channel name must contain 1 to 100 characters.');
+    }
+    this.connection
+      .prepare(
+        `INSERT INTO creator_channels
+          (channel_id, guild_id, category_id, default_name, default_limit,
+           default_bitrate, created_at_utc)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
+      )
+      .run(
+        creator.channel_id,
+        creator.guild_id,
+        creator.category_id,
+        creator.default_name,
+        creator.default_limit,
+        new Date().toISOString()
+      );
   }
 
   updateCreatorDefaults(guildId: string, changes: CreatorDefaultsChanges): number {
@@ -278,6 +313,9 @@ export class BotDatabase {
     if (!columns.some((column) => column.name === 'panel_thumbnail_url')) {
       this.connection.exec('ALTER TABLE guild_settings ADD COLUMN panel_thumbnail_url TEXT');
     }
+    if (!columns.some((column) => column.name === 'log_channel_id')) {
+      this.connection.exec('ALTER TABLE guild_settings ADD COLUMN log_channel_id TEXT');
+    }
 
     const colorColumn = columns.find((column) => column.name === 'panel_color');
     if (colorColumn?.notnull === 1) {
@@ -296,17 +334,18 @@ export class BotDatabase {
             recover_owner_settings INTEGER NOT NULL DEFAULT 1,
             allow_rename INTEGER NOT NULL DEFAULT 1,
             voice_chat_interface_enabled INTEGER NOT NULL DEFAULT 1,
+            log_channel_id TEXT,
             updated_at_utc TEXT NOT NULL
           );
           INSERT INTO guild_settings_migrated
             (guild_id, default_locale, panel_color, panel_title, panel_description,
              panel_image_url, panel_thumbnail_url,
              sync_category_perms, access_role_id, recover_owner_settings, allow_rename,
-             voice_chat_interface_enabled, updated_at_utc)
+             voice_chat_interface_enabled, log_channel_id, updated_at_utc)
           SELECT guild_id, default_locale, panel_color, panel_title, panel_description,
                  panel_image_url, panel_thumbnail_url,
                  sync_category_perms, access_role_id, recover_owner_settings, allow_rename,
-                 voice_chat_interface_enabled, updated_at_utc
+                 voice_chat_interface_enabled, log_channel_id, updated_at_utc
           FROM guild_settings;
           DROP TABLE guild_settings;
           ALTER TABLE guild_settings_migrated RENAME TO guild_settings;

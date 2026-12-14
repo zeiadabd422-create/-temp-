@@ -8,6 +8,7 @@ import {
 import { isVoiceRegion } from '../src/core/voiceRegions';
 import { BotDatabase } from '../src/database/db';
 import { panelCommand } from '../src/discord/commands/panel';
+import { creatorCommand } from '../src/discord/commands/creator';
 import {
   settingsCommand,
   validateCreatorDefaults
@@ -39,6 +40,19 @@ describe('slash command definitions', () => {
     const data = settingsCommand.toJSON();
     expect(data.default_member_permissions).toBe(String(PermissionFlagsBits.ManageGuild));
     expect(data.options.map((option) => option.name)).toEqual(['guild', 'creator']);
+    expect(data.options[0]?.options?.map((option) => option.name)).toContain('log_channel');
+    expect(data.options[0]?.options?.map((option) => option.name)).toContain('clear_log_channel');
+  });
+
+  it('restricts adding creator channels to guild managers', () => {
+    const data = creatorCommand.toJSON();
+    expect(data.default_member_permissions).toBe(String(PermissionFlagsBits.ManageGuild));
+    expect(data.options[0]?.name).toBe('add');
+    expect(data.options[0]?.options?.map((option) => option.name)).toEqual([
+      'name',
+      'default_limit',
+      'category'
+    ]);
   });
 
   it('supports media appearance controls and reset on the panel command', () => {
@@ -104,13 +118,14 @@ describe('settings command validation and persistence', () => {
       allow_rename: false,
       recover_owner_settings: true,
       sync_category_perms: false,
-      access_role_id: null
+      access_role_id: null,
+      log_channel_id: 'text-log-1'
     });
     expect(
       database.raw
         .prepare(
           `SELECT default_locale, allow_rename, recover_owner_settings,
-                  sync_category_perms, access_role_id
+                  sync_category_perms, access_role_id, log_channel_id
            FROM guild_settings WHERE guild_id = ?`
         )
         .get('guild-1')
@@ -119,7 +134,8 @@ describe('settings command validation and persistence', () => {
       allow_rename: 0,
       recover_owner_settings: 1,
       sync_category_perms: 0,
-      access_role_id: null
+      access_role_id: null,
+      log_channel_id: 'text-log-1'
     });
 
     database.raw
@@ -143,6 +159,33 @@ describe('settings command validation and persistence', () => {
     expect(() =>
       database.updateCreatorDefaults('guild-1', { default_limit: 100 })
     ).toThrow('Default voice channel limit must be an integer from 0 to 99.');
+    database.updateGuildConfiguration('guild-1', { log_channel_id: null });
+    expect(
+      database.raw
+        .prepare('SELECT log_channel_id FROM guild_settings WHERE guild_id = ?')
+        .get('guild-1')
+    ).toEqual({ log_channel_id: null });
+
+    database.createCreatorChannel({
+      channel_id: 'creator-2',
+      guild_id: 'guild-1',
+      category_id: 'category-2',
+      default_name: 'Games {user}',
+      default_limit: 6
+    });
+    expect(
+      database.raw
+        .prepare(
+          `SELECT category_id, default_name, default_limit, default_bitrate
+           FROM creator_channels WHERE channel_id = ?`
+        )
+        .get('creator-2')
+    ).toEqual({
+      category_id: 'category-2',
+      default_name: 'Games {user}',
+      default_limit: 6,
+      default_bitrate: null
+    });
     database.close();
   });
 });

@@ -15,6 +15,7 @@ import {
 } from '../../core/voice';
 import { isVoiceRegion, voiceRegionOptions } from '../../core/voiceRegions';
 import { BotDatabase } from '../../database/db';
+import { logGuildActivity } from '../../services/activityLogger';
 import {
   applyChannelPrivacy,
   loadActiveTempChannel,
@@ -343,7 +344,13 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'claim') {
-    await transferTempChannelOwnership(database, channel, active.owner_id, member.id);
+    await transferTempChannelOwnership(
+      database,
+      channel,
+      active.owner_id,
+      member.id,
+      'ownershipClaimed'
+    );
     await interaction.editReply({ content: t(locale, 'ownerClaimed') });
     return;
   }
@@ -367,21 +374,36 @@ export async function executeVoiceCommand(
     if (target.voice.channelId === channel.id) {
       await target.voice.setChannel(null, 'Blocked from temporary voice channel');
     }
+    await logGuildActivity(database, guild, 'memberBlocked', {
+      channelId: channel.id,
+      actorId: member.id,
+      memberId: target.id
+    });
     await interaction.editReply({ content: t(locale, 'blockSaved') });
     return;
   }
   if (action === 'unblock' && target) {
     await channel.permissionOverwrites.delete(target);
+    await logGuildActivity(database, guild, 'memberUnblocked', {
+      channelId: channel.id,
+      actorId: member.id,
+      memberId: target.id
+    });
     await interaction.editReply({ content: t(locale, 'unblockSaved') });
     return;
   }
   if (action === 'kick' && target) {
     await target.voice.setChannel(null, 'Kicked from temporary voice channel');
+    await logGuildActivity(database, guild, 'memberKicked', {
+      channelId: channel.id,
+      actorId: member.id,
+      memberId: target.id
+    });
     await interaction.editReply({ content: t(locale, 'kicked') });
     return;
   }
   if (action === 'delete') {
-    const deleted = await engine.deleteTempChannel(channel);
+    const deleted = await engine.deleteTempChannel(channel, false, member.id);
     await interaction.editReply({
       content: t(locale, deleted ? 'deleted' : 'deleteFailed')
     });

@@ -4,6 +4,7 @@ import { logger } from '../core/logger';
 import { panelCommand } from './commands/panel';
 import { settingsCommand } from './commands/settings';
 import { setupCommand } from './commands/setup';
+import { creatorCommand } from './commands/creator';
 import { voiceCommand } from './commands/voice';
 
 export async function deployCommands(): Promise<void> {
@@ -15,7 +16,8 @@ export async function deployCommands(): Promise<void> {
       setupCommand.toJSON(),
       panelCommand.toJSON(),
       voiceCommand.toJSON(),
-      settingsCommand.toJSON()
+      settingsCommand.toJSON(),
+      creatorCommand.toJSON()
     ]
   });
   logger.info('Application commands deployed.');

@@ -125,6 +125,14 @@ describe('panel appearance persistence', () => {
     expect(
       migratedSettingsColumns.find(({ name }) => name === 'panel_thumbnail_url')?.notnull
     ).toBe(0);
+    expect(
+      migratedSettingsColumns.find(({ name }) => name === 'log_channel_id')?.notnull
+    ).toBe(0);
+    expect(
+      migrated.raw
+        .prepare('SELECT log_channel_id FROM guild_settings WHERE guild_id = ?')
+        .get('guild-legacy')
+    ).toEqual({ log_channel_id: null });
     migrated.resetPanelAppearance('guild-legacy');
     expect(migrated.readPanelAppearance('guild-legacy')?.panel_color).toBeNull();
     migrated.close();
