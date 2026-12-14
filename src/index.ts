@@ -13,7 +13,7 @@ export async function start(): Promise<void> {
   const client = createDiscordClient();
   const voiceEngine = new VoiceEngine(database, logger);
 
-  registerVoiceStateUpdate(client, voiceEngine, logger);
+  const stopVoiceStateUpdates = registerVoiceStateUpdate(client, voiceEngine, logger);
   registerInteractionCreate(client, database, voiceEngine, logger);
   client.once('ready', (readyClient) => {
     logger.info('Discord client is ready.', {
@@ -24,10 +24,25 @@ export async function start(): Promise<void> {
     logger.error('Discord client encountered an error.', { error });
   });
 
+  let isShutdown = false;
+  const shutdown = (): void => {
+    if (isShutdown) {
+      return;
+    }
+    isShutdown = true;
+    stopVoiceStateUpdates();
+    client.destroy();
+    database.close();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   try {
     await client.login(env.discordToken);
   } catch (error) {
-    database.close();
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    shutdown();
     throw error;
   }
 }

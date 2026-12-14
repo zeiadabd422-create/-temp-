@@ -24,7 +24,8 @@ join a configured creator channel and deleted immediately after the last member 
    needs permission to manage channels and channel overwrites, move members, and
    send/read messages and embeds. The command creates a category, a join-to-create
    voice channel, and a read-only control panel. Voice-channel text panels are
-   enabled by default and can be toggled with the panel's **Chat** control.
+   enabled by default; the panel's **Chat** control toggles the control panel
+   only in that temporary channel.
 5. Add more join-to-create channels with `/creator add`; set an optional channel
    name, default room limit, and category. Without a category, the command reuses
    the configured creator category or creates one. Configure a text activity-log

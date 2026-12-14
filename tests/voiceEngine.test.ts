@@ -1,10 +1,15 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ChannelType, type Guild, type VoiceChannel, type VoiceState } from 'discord.js';
 import { BotDatabase } from '../src/database/db';
+import { Logger } from '../src/core/logger';
 import {
+  applyChannelPrivacy,
   ChannelDeletionLocks,
   formatChannelName,
   loadUserCreatorPreset,
-  shouldDeleteEmptyChannel
+  shouldDeleteEmptyChannel,
+  VoiceEngine,
+  type GuildSettingsRecord
 } from '../src/services/voiceEngine';
 
 let database: BotDatabase | undefined;
@@ -99,6 +104,47 @@ describe('voice engine helpers', () => {
     expect(shouldDeleteEmptyChannel(false, 0)).toBe(false);
   });
 
+  it('immediately deletes a tracked channel when voiceStateUpdate sees zero members', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+      )
+      .run();
+    const guild = { id: 'guild-1' } as Guild;
+    const deleteChannel = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      id: 'temp-1',
+      type: ChannelType.GuildVoice,
+      guild,
+      members: { size: 0 },
+      delete: deleteChannel
+    } as unknown as VoiceChannel;
+    const oldState = {
+      guild,
+      channelId: channel.id,
+      channel
+    } as unknown as VoiceState;
+    const newState = {
+      guild,
+      channelId: null,
+      channel: null,
+      id: 'owner-1'
+    } as unknown as VoiceState;
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+    await engine.handleVoiceStateUpdate(oldState, newState);
+
+    expect(deleteChannel).toHaveBeenCalledOnce();
+    expect(
+      database.raw
+        .prepare('SELECT channel_id FROM active_temp_channels WHERE channel_id = ?')
+        .get(channel.id)
+    ).toBeUndefined();
+  });
+
   it('suppresses a concurrent duplicate deletion and releases its lock afterward', async () => {
     const locks = new ChannelDeletionLocks();
     let releaseFirstAction = (): void => {};
@@ -121,5 +167,167 @@ describe('voice engine helpers', () => {
     releaseFirstAction();
     expect(await first).toBe(true);
     expect(await locks.run('channel-1', async () => true)).toBe(true);
+  });
+
+  it('keeps reconciliation records on unavailable guilds and transient channel fetches', async () => {
+    database = new BotDatabase(':memory:');
+    const channelIds = ['unavailable', 'transient', 'unknown', 'empty', 'not-cached'];
+    const insertActive = database.raw.prepare(
+      `INSERT INTO active_temp_channels
+        (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+       VALUES (?, ?, 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+    );
+    for (const id of channelIds) {
+      insertActive.run(id, `guild-${id}`);
+    }
+
+    const makeGuild = (
+      id: string,
+      available: boolean,
+      fetch: (channelId: string) => Promise<unknown>
+    ): Guild =>
+      ({
+        id,
+        available,
+        channels: { cache: new Map(), fetch }
+      }) as unknown as Guild;
+    const emptyDelete = vi.fn().mockResolvedValue(undefined);
+    const emptyChannel = {
+      id: 'empty',
+      type: ChannelType.GuildVoice,
+      guild: { id: 'guild-empty' },
+      members: { size: 0 },
+      delete: emptyDelete
+    } as unknown as VoiceChannel;
+
+    const unavailableFetch = vi.fn().mockResolvedValue(null);
+    const transientFetch = vi.fn().mockRejectedValue(
+      Object.assign(new Error('temporary network failure'), { code: 50001 })
+    );
+    const unknownFetch = vi.fn().mockRejectedValue(
+      Object.assign(new Error('Unknown Channel'), { code: 10003 })
+    );
+    const emptyFetch = vi.fn().mockResolvedValue(emptyChannel);
+    const missingFetch = vi.fn().mockResolvedValue(null);
+    const guilds = [
+      makeGuild('guild-unavailable', false, unavailableFetch),
+      makeGuild('guild-transient', true, transientFetch),
+      makeGuild('guild-unknown', true, unknownFetch),
+      makeGuild('guild-empty', true, emptyFetch),
+      makeGuild('guild-not-cached', true, missingFetch)
+    ];
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+    await engine.reconcileOnReady(guilds);
+
+    const remaining = database.raw
+      .prepare('SELECT channel_id FROM active_temp_channels ORDER BY channel_id')
+      .all() as Array<{ channel_id: string }>;
+    expect(remaining.map(({ channel_id }) => channel_id)).toEqual([
+      'not-cached',
+      'transient',
+      'unavailable'
+    ]);
+    expect(unavailableFetch).not.toHaveBeenCalled();
+    expect(transientFetch).toHaveBeenCalledWith('transient');
+    expect(unknownFetch).toHaveBeenCalledWith('unknown');
+    expect(missingFetch).toHaveBeenCalledWith('not-cached');
+    expect(emptyDelete).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['public', null, [['guild-1', { ViewChannel: null, Connect: null }]]],
+    [
+      'public',
+      'role-1',
+      [
+        ['guild-1', { ViewChannel: false, Connect: false }],
+        ['role-1', { ViewChannel: true, Connect: true }]
+      ]
+    ],
+    ['locked', null, [['guild-1', { ViewChannel: null, Connect: false }]]],
+    [
+      'locked',
+      'role-1',
+      [
+        ['guild-1', { ViewChannel: false, Connect: false }],
+        ['role-1', { Connect: false }]
+      ]
+    ],
+    ['hidden', null, [['guild-1', { ViewChannel: false, Connect: false }]]],
+    [
+      'hidden',
+      'role-1',
+      [
+        ['guild-1', { ViewChannel: false, Connect: false }],
+        ['role-1', { ViewChannel: false, Connect: false }]
+      ]
+    ]
+  ] as const)(
+    'applies %s privacy with access role %s',
+    async (privacy, accessRoleId, expectedEdits) => {
+      const edit = vi.fn().mockResolvedValue(undefined);
+      const channel = {
+        guild: { roles: { everyone: { id: 'guild-1' } } },
+        parent: null,
+        permissionOverwrites: { edit }
+      } as unknown as VoiceChannel;
+      const settings = {
+        sync_category_perms: 0,
+        access_role_id: accessRoleId
+      } as GuildSettingsRecord;
+
+      await applyChannelPrivacy(channel, settings, privacy);
+
+      expect(edit.mock.calls).toEqual(expectedEdits);
+    }
+  );
+
+  it('toggles only the current channel control panel and preserves guild defaults', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO guild_settings (guild_id, voice_chat_interface_enabled, updated_at_utc)
+         VALUES ('guild-1', 0, '2026-01-01T00:00:00.000Z')`
+      )
+      .run();
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+      )
+      .run();
+
+    const deleteMessage = vi.fn().mockResolvedValue(undefined);
+    const send = vi.fn().mockResolvedValue({ id: 'panel-1' });
+    const fetchMessage = vi.fn().mockResolvedValue({ delete: deleteMessage });
+    const channel = {
+      id: 'temp-1',
+      guild: { id: 'guild-1' },
+      send,
+      messages: { fetch: fetchMessage }
+    } as unknown as VoiceChannel;
+    const settings = {
+      default_locale: 'en',
+      panel_color: null,
+      panel_title: null,
+      panel_description: null,
+      panel_image_url: null,
+      panel_thumbnail_url: null,
+      voice_chat_interface_enabled: 0
+    } as GuildSettingsRecord;
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+    expect(await engine.toggleControlPanel(channel, settings)).toBe(true);
+    expect(await engine.toggleControlPanel(channel, settings)).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+    expect(fetchMessage).toHaveBeenCalledWith('panel-1');
+    expect(deleteMessage).toHaveBeenCalledOnce();
+    expect(
+      database.raw
+        .prepare('SELECT voice_chat_interface_enabled FROM guild_settings WHERE guild_id = ?')
+        .get('guild-1')
+    ).toEqual({ voice_chat_interface_enabled: 0 });
   });
 });

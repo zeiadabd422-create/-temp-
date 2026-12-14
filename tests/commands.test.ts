@@ -1,5 +1,5 @@
-import { PermissionFlagsBits } from 'discord.js';
-import { describe, expect, it } from 'vitest';
+import { PermissionFlagsBits, type ChatInputCommandInteraction } from 'discord.js';
+import { describe, expect, it, vi } from 'vitest';
 import {
   getVoicePresetLimit,
   isValidVoiceLimit,
@@ -11,6 +11,8 @@ import { panelCommand } from '../src/discord/commands/panel';
 import { creatorCommand } from '../src/discord/commands/creator';
 import {
   settingsCommand,
+  executeSettingsCommand,
+  validateAccessRole,
   validateCreatorDefaults
 } from '../src/discord/commands/settings';
 import { voiceCommand } from '../src/discord/commands/voice';
@@ -88,6 +90,43 @@ describe('voice command validation', () => {
 });
 
 describe('settings command validation and persistence', () => {
+  it('rejects @everyone and managed access roles', () => {
+    expect(validateAccessRole(null, 'guild-1')).toBeUndefined();
+    expect(validateAccessRole({ id: 'guild-1', managed: false }, 'guild-1')).toBe(
+      'settingsAccessRoleEveryone'
+    );
+    expect(validateAccessRole({ id: 'role-1', managed: true }, 'guild-1')).toBe(
+      'settingsAccessRoleManaged'
+    );
+    expect(validateAccessRole({ id: 'role-2', managed: false }, 'guild-1')).toBeUndefined();
+  });
+
+  it('returns localized errors when invalid access roles are configured', async () => {
+    const database = new BotDatabase(':memory:');
+    for (const [role, message] of [
+      [{ id: 'guild-1', managed: false }, 'The @everyone role cannot be used as the access role.'],
+      [{ id: 'role-managed', managed: true }, 'Managed integration roles cannot be used as the access role.']
+    ] as const) {
+      const reply = vi.fn();
+      const interaction = {
+        guild: { id: 'guild-1' },
+        memberPermissions: { has: () => true },
+        options: {
+          getSubcommand: () => 'guild',
+          getRole: () => role,
+          getChannel: () => null,
+          getBoolean: () => false
+        },
+        reply
+      } as unknown as ChatInputCommandInteraction;
+
+      await executeSettingsCommand(interaction, database);
+
+      expect(reply).toHaveBeenCalledWith({ content: message, ephemeral: true });
+    }
+    database.close();
+  });
+
   it('validates partial creator defaults and requires at least one value', () => {
     expect(validateCreatorDefaults('  The {user} room ', null)).toEqual({
       valid: true,

@@ -265,8 +265,8 @@ export async function applyChannelPrivacy(
   });
   if (accessRoleId) {
     await channel.permissionOverwrites.edit(accessRoleId, {
-      ViewChannel: true,
-      Connect: true
+      ViewChannel: false,
+      Connect: false
     });
   }
 }
@@ -309,10 +309,28 @@ export class VoiceEngine {
     for (const record of records) {
       try {
         const guild = guildById.get(record.guild_id);
-        const channel = guild?.channels.cache.get(record.channel_id);
+        if (!guild || !guild.available) {
+          continue;
+        }
 
-        if (!guild || !channel) {
-          this.removeActiveRecord(record.channel_id);
+        let channel = guild.channels.cache.get(record.channel_id);
+        if (!channel) {
+          try {
+            channel = await guild.channels.fetch(record.channel_id) ?? undefined;
+          } catch (error) {
+            if (hasDiscordErrorCode(error, 10003)) {
+              this.removeActiveRecord(record.channel_id);
+            } else {
+              this.log.warn('Could not fetch a tracked temporary voice channel during reconciliation.', {
+                channelId: record.channel_id,
+                guildId: record.guild_id,
+                error
+              });
+            }
+            continue;
+          }
+        }
+        if (!channel) {
           continue;
         }
 
@@ -321,12 +339,11 @@ export class VoiceEngine {
             channelId: record.channel_id,
             guildId: record.guild_id
           });
-          this.removeActiveRecord(record.channel_id);
           continue;
         }
 
         if (shouldDeleteEmptyChannel(true, channel.members.size)) {
-          await this.deleteTempChannel(channel as VoiceChannel, true);
+          await this.deleteTempChannel(channel, true);
         }
       } catch (error) {
         this.log.error('Failed to reconcile a temporary voice channel.', {
@@ -356,7 +373,7 @@ export class VoiceEngine {
       try {
         await channel.delete('Temporary voice channel cleanup');
       } catch (error) {
-        if (error instanceof DiscordAPIError && error.code === 10003) {
+        if (hasDiscordErrorCode(error, 10003)) {
           this.removeActiveRecord(channel.id);
           return true;
         }
@@ -384,16 +401,6 @@ export class VoiceEngine {
     });
   }
 
-  async setGuildChatInterfaceEnabled(guildId: string, enabled: boolean): Promise<void> {
-    this.database.raw
-      .prepare(
-        `UPDATE guild_settings
-         SET voice_chat_interface_enabled = ?, updated_at_utc = ?
-         WHERE guild_id = ?`
-      )
-      .run(Number(enabled), new Date().toISOString(), guildId);
-  }
-
   async sendFreshControlPanel(channel: VoiceChannel, settings: GuildSettingsRecord): Promise<string> {
     const message = await channel.send(
       createInterfacePanel(
@@ -409,6 +416,24 @@ export class VoiceEngine {
       .prepare('UPDATE active_temp_channels SET control_message_id = ? WHERE channel_id = ?')
       .run(message.id, channel.id);
     return message.id;
+  }
+
+  async toggleControlPanel(
+    channel: VoiceChannel,
+    settings: GuildSettingsRecord
+  ): Promise<boolean> {
+    const active = loadActiveTempChannel(this.database.raw, channel.id, channel.guild.id);
+    if (!active) {
+      throw new Error('Temporary channel is no longer tracked.');
+    }
+
+    if (active.control_message_id) {
+      await this.deleteCurrentControlPanel(channel);
+      return false;
+    }
+
+    await this.sendFreshControlPanel(channel, settings);
+    return true;
   }
 
   async deleteCurrentControlPanel(channel: VoiceChannel): Promise<void> {
@@ -448,7 +473,7 @@ export class VoiceEngine {
       try {
         await channel.delete('Temporary voice channel is empty');
       } catch (error) {
-        if (error instanceof DiscordAPIError && error.code === 10003) {
+        if (hasDiscordErrorCode(error, 10003)) {
           this.removeActiveRecord(channelId);
           return true;
         }
@@ -687,6 +712,15 @@ export function grantOwnerPermissions(
     SendMessages: true,
     ReadMessageHistory: true
   });
+}
+
+function hasDiscordErrorCode(error: unknown, code: number): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === code
+  );
 }
 
 export async function revokeOwnerPermissions(

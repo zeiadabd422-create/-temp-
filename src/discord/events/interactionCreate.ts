@@ -282,16 +282,11 @@ async function handleButton(
   }
 
   if (action === 'chat') {
-    const currentlyEnabled = settings.voice_chat_interface_enabled === 1;
-    if (currentlyEnabled) {
-      await engine.deleteCurrentControlPanel(channel);
-      await engine.setGuildChatInterfaceEnabled(context.guild.id, false);
-      await sendSuccess(interaction, localized(locale, 'chatDisabled'));
-    } else {
-      await engine.setGuildChatInterfaceEnabled(context.guild.id, true);
-      await engine.sendFreshControlPanel(channel, settings);
-      await sendSuccess(interaction, localized(locale, 'chatEnabled'));
-    }
+    const enabled = await engine.toggleControlPanel(channel, settings);
+    await sendSuccess(
+      interaction,
+      localized(locale, enabled ? 'chatEnabled' : 'chatDisabled')
+    );
     return;
   }
 

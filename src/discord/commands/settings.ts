@@ -17,6 +17,22 @@ export type CreatorDefaultsValidation =
   | { valid: true; changes: CreatorDefaultsChanges }
   | { valid: false; error: TranslationKey };
 
+export function validateAccessRole(
+  role: { id: string; managed: boolean } | null,
+  guildId: string
+): TranslationKey | undefined {
+  if (!role) {
+    return undefined;
+  }
+  if (role.id === guildId) {
+    return 'settingsAccessRoleEveryone';
+  }
+  if (role.managed) {
+    return 'settingsAccessRoleManaged';
+  }
+  return undefined;
+}
+
 export function validateCreatorDefaults(
   name: string | null,
   limit: number | null
@@ -156,6 +172,11 @@ export async function executeSettingsCommand(
         return;
       }
       await reply(interaction, locale, 'settingsRoleConflict');
+      return;
+    }
+    const accessRoleError = validateAccessRole(accessRole, guild.id);
+    if (accessRoleError) {
+      await reply(interaction, locale, accessRoleError);
       return;
     }
     if (
