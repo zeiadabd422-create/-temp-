@@ -301,7 +301,8 @@ async function handleButton(
 
 async function handleModal(
   interaction: import('discord.js').ModalSubmitInteraction,
-  database: BotDatabase
+  database: BotDatabase,
+  engine: VoiceEngine
 ): Promise<void> {
   const [, action, channelId] = interaction.customId.split(':');
   if ((action !== 'name' && action !== 'limit') || !channelId) {
@@ -332,11 +333,15 @@ async function handleModal(
       return;
     }
 
-    await channel.setName(name);
-    saveUserCreatorPreset(database.raw, member.id, context.guild.id, active.creator_channel_id, {
-      channel_name: name
+    const renamed = await engine.renameTemporaryChannel(channel, name, () => {
+      saveUserCreatorPreset(database.raw, member.id, context.guild.id, active.creator_channel_id, {
+        channel_name: name
+      });
     });
-    await sendSuccess(interaction, localized(locale, 'nameSaved'));
+    await sendSuccess(
+      interaction,
+      localized(locale, renamed ? 'nameSaved' : 'renameCooldown')
+    );
     return;
   }
 
@@ -351,9 +356,11 @@ async function handleModal(
     return;
   }
 
-  await channel.setUserLimit(userLimit);
-  saveUserCreatorPreset(database.raw, member.id, context.guild.id, active.creator_channel_id, {
-    user_limit: userLimit
+  await engine.withChannelMutation(channel.id, async () => {
+    await channel.setUserLimit(userLimit);
+    saveUserCreatorPreset(database.raw, member.id, context.guild.id, active.creator_channel_id, {
+      user_limit: userLimit
+    });
   });
   await sendSuccess(interaction, localized(locale, 'limitSaved'));
 }
@@ -381,26 +388,28 @@ async function handlePrivacySelection(
   }
 
   await interaction.deferReply({ ephemeral: true });
-  await applyChannelPrivacy(context.channel, context.settings, privacy);
-  const changes: Partial<
-    Pick<UserCreatorPresetRecord, 'is_locked' | 'is_hidden'>
-  > = {
-    is_locked: Number(privacy === 'locked'),
-    is_hidden: Number(privacy === 'hidden')
-  };
-  saveUserCreatorPreset(
-    database.raw,
-    context.member.id,
-    context.guild.id,
-    context.active.creator_channel_id,
-    changes
-  );
+  await applyChannelPrivacy(context.channel, context.settings, privacy, () => {
+    const changes: Partial<
+      Pick<UserCreatorPresetRecord, 'is_locked' | 'is_hidden'>
+    > = {
+      is_locked: Number(privacy === 'locked'),
+      is_hidden: Number(privacy === 'hidden')
+    };
+    saveUserCreatorPreset(
+      database.raw,
+      context.member.id,
+      context.guild.id,
+      context.active.creator_channel_id,
+      changes
+    );
+  });
   await sendSuccess(interaction, localized(context.locale, 'privacySaved'));
 }
 
 async function handleRegionSelection(
   interaction: StringSelectMenuInteraction,
-  database: BotDatabase
+  database: BotDatabase,
+  engine: VoiceEngine
 ): Promise<void> {
   const channelId = parseChannelId(interaction.customId);
   if (!channelId) {
@@ -421,13 +430,16 @@ async function handleRegionSelection(
   }
 
   await interaction.deferReply({ ephemeral: true });
-  await context.channel.edit({ rtcRegion: region === 'automatic' ? null : region });
+  await engine.withChannelMutation(context.channel.id, () =>
+    context.channel.edit({ rtcRegion: region === 'automatic' ? null : region })
+  );
   await sendSuccess(interaction, localized(context.locale, 'regionSaved'));
 }
 
 async function handleUserSelection(
   interaction: UserSelectMenuInteraction,
-  database: BotDatabase
+  database: BotDatabase,
+  engine: VoiceEngine
 ): Promise<void> {
   const [, action, channelId] = interaction.customId.split(':');
   if (!channelId) {
@@ -475,24 +487,30 @@ async function handleUserSelection(
 
   switch (action) {
     case 'trust':
-      await context.channel.permissionOverwrites.edit(target, {
-        ViewChannel: true,
-        Connect: true
-      });
+      await engine.withChannelMutation(context.channel.id, () =>
+        context.channel.permissionOverwrites.edit(target, {
+          ViewChannel: true,
+          Connect: true
+        })
+      );
       await sendSuccess(interaction, localized(context.locale, 'trustSaved'));
       return;
     case 'untrust':
-      await context.channel.permissionOverwrites.delete(target);
+      await engine.withChannelMutation(context.channel.id, () =>
+        context.channel.permissionOverwrites.delete(target)
+      );
       await sendSuccess(interaction, localized(context.locale, 'untrustSaved'));
       return;
     case 'block':
-      await context.channel.permissionOverwrites.edit(target, {
-        ViewChannel: false,
-        Connect: false
+      await engine.withChannelMutation(context.channel.id, async () => {
+        await context.channel.permissionOverwrites.edit(target, {
+          ViewChannel: false,
+          Connect: false
+        });
+        if (target.voice.channelId === context.channel.id) {
+          await target.voice.setChannel(null, 'Blocked from temporary voice channel');
+        }
       });
-      if (target.voice.channelId === context.channel.id) {
-        await target.voice.setChannel(null, 'Blocked from temporary voice channel');
-      }
       await logGuildActivity(database, context.guild, 'memberBlocked', {
         channelId: context.channel.id,
         actorId: context.member.id,
@@ -501,7 +519,9 @@ async function handleUserSelection(
       await sendSuccess(interaction, localized(context.locale, 'blockSaved'));
       return;
     case 'unblock':
-      await context.channel.permissionOverwrites.delete(target);
+      await engine.withChannelMutation(context.channel.id, () =>
+        context.channel.permissionOverwrites.delete(target)
+      );
       await logGuildActivity(database, context.guild, 'memberUnblocked', {
         channelId: context.channel.id,
         actorId: context.member.id,
@@ -510,7 +530,9 @@ async function handleUserSelection(
       await sendSuccess(interaction, localized(context.locale, 'unblockSaved'));
       return;
     case 'kick':
-      await target.voice.setChannel(null, 'Kicked from temporary voice channel');
+      await engine.withChannelMutation(context.channel.id, () =>
+        target.voice.setChannel(null, 'Kicked from temporary voice channel')
+      );
       await logGuildActivity(database, context.guild, 'memberKicked', {
         channelId: context.channel.id,
         actorId: context.member.id,
@@ -564,13 +586,13 @@ async function dispatchInteraction(
     }
   } else if (interaction.isModalSubmit()) {
     if (interaction.customId.startsWith('tv:')) {
-      await handleModal(interaction, database);
+      await handleModal(interaction, database, engine);
     }
   } else if (interaction.isStringSelectMenu()) {
     if (interaction.customId.startsWith('tv:privacy:')) {
       await handlePrivacySelection(interaction, database);
     } else if (interaction.customId.startsWith('tv:region:')) {
-      await handleRegionSelection(interaction, database);
+      await handleRegionSelection(interaction, database, engine);
     } else if (interaction.customId.startsWith('tv:')) {
       await sendError(
         interaction,
@@ -579,7 +601,7 @@ async function dispatchInteraction(
     }
   } else if (interaction.isUserSelectMenu()) {
     if (interaction.customId.startsWith('tv:')) {
-      await handleUserSelection(interaction, database);
+      await handleUserSelection(interaction, database, engine);
     }
   }
 }

@@ -312,17 +312,22 @@ export async function executeVoiceCommand(
   await interaction.deferReply({ ephemeral: true });
 
   if (action === 'name' && name) {
-    await channel.setName(name);
-    saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
-      channel_name: name
+    const renamed = await engine.renameTemporaryChannel(channel, name, () => {
+      saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
+        channel_name: name
+      });
     });
-    await interaction.editReply({ content: t(locale, 'nameSaved') });
+    await interaction.editReply({
+      content: t(locale, renamed ? 'nameSaved' : 'renameCooldown')
+    });
     return;
   }
   if ((action === 'limit' || action === 'preset') && limit !== undefined) {
-    await channel.setUserLimit(limit);
-    saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
-      user_limit: limit
+    await engine.withChannelMutation(channel.id, async () => {
+      await channel.setUserLimit(limit);
+      saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
+        user_limit: limit
+      });
     });
     await interaction.editReply({
       content: t(locale, action === 'preset' ? 'presetSaved' : 'limitSaved')
@@ -330,16 +335,19 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'privacy' && privacy) {
-    await applyChannelPrivacy(channel, settings, privacy);
-    saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
-      is_locked: Number(privacy === 'locked'),
-      is_hidden: Number(privacy === 'hidden')
+    await applyChannelPrivacy(channel, settings, privacy, () => {
+      saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
+        is_locked: Number(privacy === 'locked'),
+        is_hidden: Number(privacy === 'hidden')
+      });
     });
     await interaction.editReply({ content: t(locale, 'privacySaved') });
     return;
   }
   if (action === 'region' && region) {
-    await channel.edit({ rtcRegion: region === 'automatic' ? null : region });
+    await engine.withChannelMutation(channel.id, () =>
+      channel.edit({ rtcRegion: region === 'automatic' ? null : region })
+    );
     await interaction.editReply({ content: t(locale, 'regionSaved') });
     return;
   }
@@ -360,20 +368,26 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'trust' && target) {
-    await channel.permissionOverwrites.edit(target, { ViewChannel: true, Connect: true });
+    await engine.withChannelMutation(channel.id, () =>
+      channel.permissionOverwrites.edit(target, { ViewChannel: true, Connect: true })
+    );
     await interaction.editReply({ content: t(locale, 'trustSaved') });
     return;
   }
   if (action === 'untrust' && target) {
-    await channel.permissionOverwrites.delete(target);
+    await engine.withChannelMutation(channel.id, () =>
+      channel.permissionOverwrites.delete(target)
+    );
     await interaction.editReply({ content: t(locale, 'untrustSaved') });
     return;
   }
   if (action === 'block' && target) {
-    await channel.permissionOverwrites.edit(target, { ViewChannel: false, Connect: false });
-    if (target.voice.channelId === channel.id) {
-      await target.voice.setChannel(null, 'Blocked from temporary voice channel');
-    }
+    await engine.withChannelMutation(channel.id, async () => {
+      await channel.permissionOverwrites.edit(target, { ViewChannel: false, Connect: false });
+      if (target.voice.channelId === channel.id) {
+        await target.voice.setChannel(null, 'Blocked from temporary voice channel');
+      }
+    });
     await logGuildActivity(database, guild, 'memberBlocked', {
       channelId: channel.id,
       actorId: member.id,
@@ -383,7 +397,9 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'unblock' && target) {
-    await channel.permissionOverwrites.delete(target);
+    await engine.withChannelMutation(channel.id, () =>
+      channel.permissionOverwrites.delete(target)
+    );
     await logGuildActivity(database, guild, 'memberUnblocked', {
       channelId: channel.id,
       actorId: member.id,
@@ -393,7 +409,9 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'kick' && target) {
-    await target.voice.setChannel(null, 'Kicked from temporary voice channel');
+    await engine.withChannelMutation(channel.id, () =>
+      target.voice.setChannel(null, 'Kicked from temporary voice channel')
+    );
     await logGuildActivity(database, guild, 'memberKicked', {
       channelId: channel.id,
       actorId: member.id,

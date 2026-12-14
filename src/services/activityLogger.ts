@@ -60,6 +60,27 @@ function isSupportedLogChannel(
     channel?.type === ChannelType.GuildAnnouncement;
 }
 
+function isUnavailableLogChannelError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+  return error.code === 10003 || error.code === 50001 || error.code === 50013;
+}
+
+function clearLogChannel(
+  database: BotDatabase,
+  guildId: string,
+  channelId: string
+): void {
+  database.raw
+    .prepare(
+      `UPDATE guild_settings
+       SET log_channel_id = NULL, updated_at_utc = ?
+       WHERE guild_id = ? AND log_channel_id = ?`
+    )
+    .run(new Date().toISOString(), guildId, channelId);
+}
+
 export async function logGuildActivity(
   database: BotDatabase,
   guild: Guild,
@@ -80,6 +101,9 @@ export async function logGuildActivity(
     try {
       channel = await guild.channels.fetch(settings.log_channel_id);
     } catch (error) {
+      if (isUnavailableLogChannelError(error)) {
+        clearLogChannel(database, guild.id, settings.log_channel_id);
+      }
       log.warn('Could not resolve the configured activity log channel.', {
         guildId: guild.id,
         channelId: settings.log_channel_id,
@@ -102,6 +126,9 @@ export async function logGuildActivity(
       )
     );
   } catch (error) {
+    if (isUnavailableLogChannelError(error)) {
+      clearLogChannel(database, guild.id, settings.log_channel_id);
+    }
     log.warn('Could not send an activity log entry.', {
       guildId: guild.id,
       channelId: settings.log_channel_id,

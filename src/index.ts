@@ -3,6 +3,7 @@ import { createDiscordClient } from './discord/client';
 import { BotDatabase } from './database/db';
 import { Logger } from './core/logger';
 import { registerInteractionCreate } from './discord/events/interactionCreate';
+import { registerChannelLifecycle } from './discord/events/channelLifecycle';
 import { registerVoiceStateUpdate } from './discord/events/voiceStateUpdate';
 import { VoiceEngine } from './services/voiceEngine';
 
@@ -14,6 +15,12 @@ export async function start(): Promise<void> {
   const voiceEngine = new VoiceEngine(database, logger);
 
   const stopVoiceStateUpdates = registerVoiceStateUpdate(client, voiceEngine, logger);
+  const stopChannelLifecycle = registerChannelLifecycle(
+    client,
+    database,
+    voiceEngine,
+    logger
+  );
   registerInteractionCreate(client, database, voiceEngine, logger);
   client.once('ready', (readyClient) => {
     logger.info('Discord client is ready.', {
@@ -31,6 +38,7 @@ export async function start(): Promise<void> {
     }
     isShutdown = true;
     stopVoiceStateUpdates();
+    stopChannelLifecycle();
     client.destroy();
     database.close();
   };

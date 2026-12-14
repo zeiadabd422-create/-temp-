@@ -8,6 +8,7 @@ import {
   formatChannelName,
   loadUserCreatorPreset,
   shouldDeleteEmptyChannel,
+  transferTempChannelOwnership,
   VoiceEngine,
   type GuildSettingsRecord
 } from '../src/services/voiceEngine';
@@ -329,5 +330,51 @@ describe('voice engine helpers', () => {
         .prepare('SELECT voice_chat_interface_enabled FROM guild_settings WHERE guild_id = ?')
         .get('guild-1')
     ).toEqual({ voice_chat_interface_enabled: 0 });
+  });
+
+  it('serializes competing ownership transfers and ignores a departed old owner', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
+      )
+      .run();
+
+    const deleteOldOwner = vi.fn().mockRejectedValue(
+      Object.assign(new Error('Unknown Member'), { code: 10007 })
+    );
+    const edit = vi.fn(async () => {
+      expect(
+        database?.raw
+          .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
+          .get('temp-1')
+      ).toEqual({ owner_id: 'owner-2' });
+    });
+    const channel = {
+      id: 'temp-1',
+      guild: { id: 'guild-1', channels: { cache: new Map() } },
+      permissionOverwrites: {
+        cache: new Map([['owner-1', { delete: deleteOldOwner }]]),
+        edit
+      }
+    } as unknown as VoiceChannel;
+
+    const results = await Promise.allSettled([
+      transferTempChannelOwnership(database, channel, 'owner-1', 'owner-2'),
+      transferTempChannelOwnership(database, channel, 'owner-1', 'owner-3')
+    ]);
+
+    expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(({ status }) => status === 'rejected')).toHaveLength(1);
+    expect(
+      database.raw
+        .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
+        .get('temp-1')
+    ).toEqual({ owner_id: 'owner-2' });
+    expect(deleteOldOwner).toHaveBeenCalledOnce();
+    expect(edit).toHaveBeenCalledOnce();
+    expect(edit.mock.calls[0]?.[1]).not.toHaveProperty('ManageChannels');
   });
 });

@@ -62,6 +62,7 @@
   "actionDone": "Done.",
   "nameSaved": "Channel name updated.",
   "renameDisabled": "Renaming is disabled in this server.",
+  "renameCooldown": "This channel has reached its rename limit. Try again after the cooldown.",
   "limitSaved": "User limit updated.",
   "privacySaved": "Privacy updated.",
   "trustSaved": "Member trusted.",
