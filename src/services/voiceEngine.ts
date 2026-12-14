@@ -16,7 +16,9 @@ import { createInterfacePanel } from '../discord/components/interfacePanel';
 export interface GuildSettingsRecord {
   guild_id: string;
   default_locale: string;
-  panel_color: string;
+  panel_color: string | null;
+  panel_title: string | null;
+  panel_description: string | null;
   sync_category_perms: number;
   access_role_id: string | null;
   recover_owner_settings: number;
@@ -33,6 +35,7 @@ export interface CreatorChannelRecord {
   default_limit: number;
   default_bitrate: number | null;
   interface_channel_id: string | null;
+  interface_message_id: string | null;
   created_at_utc: string;
 }
 
@@ -374,7 +377,12 @@ export class VoiceEngine {
 
   async sendFreshControlPanel(channel: VoiceChannel, settings: GuildSettingsRecord): Promise<string> {
     const message = await channel.send(
-      createInterfacePanel(settings.default_locale, settings.panel_color)
+      createInterfacePanel(
+        settings.default_locale,
+        settings.panel_color,
+        settings.panel_title,
+        settings.panel_description
+      )
     );
     this.database.raw
       .prepare('UPDATE active_temp_channels SET control_message_id = ? WHERE channel_id = ?')

@@ -19,6 +19,7 @@ import { t, type Locale, type TranslationKey } from '../../core/i18n';
 import { Logger, logger as defaultLogger } from '../../core/logger';
 import { BotDatabase } from '../../database/db';
 import { createPrivacySelect, createRegionSelect, createUserSelect } from '../components/interfacePanel';
+import { executePanelCommand } from '../commands/panel';
 import { executeSetupCommand } from '../commands/setup';
 import {
   applyChannelPrivacy,
@@ -552,6 +553,8 @@ async function dispatchInteraction(
   if (interaction.isChatInputCommand()) {
     if (interaction.commandName === 'setup') {
       await executeSetupCommand(interaction, database, log);
+    } else if (interaction.commandName === 'panel') {
+      await executePanelCommand(interaction, database);
     } else {
       await interaction.reply({
         content: t(getInteractionLocale(interaction, database), 'errorGeneric'),

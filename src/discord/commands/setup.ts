@@ -49,9 +49,9 @@ export async function executeSetupCommand(
     (requestedLocale === null && currentSettings?.default_locale === 'ar')
       ? 'ar'
       : 'en';
-  const color = interaction.options.getString('color') ?? '#5865F2';
+  const color = interaction.options.getString('color');
 
-  if (!/^#[\da-f]{6}$/i.test(color)) {
+  if (color !== null && !/^#[\da-f]{6}$/i.test(color)) {
     await interaction.reply({ content: t(locale, 'setupInvalidColor'), ephemeral: true });
     return;
   }
@@ -146,7 +146,18 @@ export async function executeSetupCommand(
     });
     persistSetup();
 
-    await interfaceChannel.send(createInterfacePanel(locale, color));
+    const appearance = database.readPanelAppearance(guild.id);
+    const interfaceMessage = await interfaceChannel.send(
+      createInterfacePanel(
+        locale,
+        appearance?.panel_color,
+        appearance?.panel_title,
+        appearance?.panel_description
+      )
+    );
+    database.raw
+      .prepare('UPDATE creator_channels SET interface_message_id = ? WHERE channel_id = ?')
+      .run(interfaceMessage.id, creatorChannel.id);
     await interaction.editReply({
       content: t(locale, 'setupSuccess', {
         category: category.name,
