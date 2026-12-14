@@ -11,6 +11,7 @@ const schema = `
     access_role_id TEXT,
     recover_owner_settings INTEGER NOT NULL DEFAULT 1,
     allow_rename INTEGER NOT NULL DEFAULT 1,
+    voice_chat_interface_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at_utc TEXT NOT NULL
   );
 
@@ -53,6 +54,8 @@ const schema = `
     ON user_creator_presets (guild_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_active_temp_channels_guild
     ON active_temp_channels (guild_id);
+  CREATE INDEX IF NOT EXISTS idx_active_temp_channels_creator
+    ON active_temp_channels (creator_channel_id);
 `;
 
 export class BotDatabase {
@@ -67,6 +70,7 @@ export class BotDatabase {
     this.connection.pragma('journal_mode = WAL');
     this.connection.pragma('foreign_keys = ON');
     this.connection.exec(schema);
+    this.migrateGuildSettings();
   }
 
   get raw(): BetterSqlite3.Database {
@@ -75,5 +79,17 @@ export class BotDatabase {
 
   close(): void {
     this.connection.close();
+  }
+
+  private migrateGuildSettings(): void {
+    const columns = this.connection.pragma('table_info(guild_settings)') as Array<{
+      name: string;
+    }>;
+
+    if (!columns.some((column) => column.name === 'voice_chat_interface_enabled')) {
+      this.connection.exec(
+        'ALTER TABLE guild_settings ADD COLUMN voice_chat_interface_enabled INTEGER NOT NULL DEFAULT 1'
+      );
+    }
   }
 }
