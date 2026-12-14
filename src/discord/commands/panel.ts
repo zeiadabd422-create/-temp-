@@ -4,7 +4,7 @@ import {
   type ChatInputCommandInteraction
 } from 'discord.js';
 import { t, type Locale } from '../../core/i18n';
-import { isValidPanelColor } from '../../core/panelAppearance';
+import { isValidPanelColor, isValidPanelMediaUrl } from '../../core/panelAppearance';
 import { BotDatabase } from '../../database/db';
 import { refreshInterfacePanel } from '../components/interfacePanel';
 
@@ -40,6 +40,30 @@ export const panelCommand = new SlashCommandBuilder()
           .setName('description')
           .setDescription(t('en', 'panelDescriptionOptionDescription'))
           .setMaxLength(4096)
+      )
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('image')
+      .setDescription(t('en', 'panelImageDescription'))
+      .addStringOption((option) =>
+        option
+          .setName('url')
+          .setDescription(t('en', 'panelMediaUrlDescription'))
+          .setRequired(true)
+          .setMaxLength(2048)
+      )
+  )
+  .addSubcommand((subcommand) =>
+    subcommand
+      .setName('thumbnail')
+      .setDescription(t('en', 'panelThumbnailDescription'))
+      .addStringOption((option) =>
+        option
+          .setName('url')
+          .setDescription(t('en', 'panelMediaUrlDescription'))
+          .setRequired(true)
+          .setMaxLength(2048)
       )
   )
   .addSubcommand((subcommand) =>
@@ -109,6 +133,16 @@ export async function executePanelCommand(
         normalizedDescription.toLowerCase() === 'reset' ? null : normalizedDescription;
     }
     database.updatePanelAppearance(guild.id, changes);
+  } else if (subcommand === 'image' || subcommand === 'thumbnail') {
+    const url = interaction.options.getString('url', true).trim();
+    const field = subcommand === 'image' ? 'panel_image_url' : 'panel_thumbnail_url';
+    if (url.toLowerCase() !== 'clear' && !isValidPanelMediaUrl(url)) {
+      await interaction.reply({ content: t(locale, 'panelInvalidMediaUrl'), ephemeral: true });
+      return;
+    }
+    database.updatePanelAppearance(guild.id, {
+      [field]: url.toLowerCase() === 'clear' ? null : url
+    });
   } else {
     database.resetPanelAppearance(guild.id);
   }

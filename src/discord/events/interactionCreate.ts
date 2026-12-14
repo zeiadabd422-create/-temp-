@@ -16,18 +16,20 @@ import {
   type VoiceChannel
 } from 'discord.js';
 import { t, type Locale, type TranslationKey } from '../../core/i18n';
+import { isVoiceRegion } from '../../core/voiceRegions';
 import { Logger, logger as defaultLogger } from '../../core/logger';
 import { BotDatabase } from '../../database/db';
 import { createPrivacySelect, createRegionSelect, createUserSelect } from '../components/interfacePanel';
 import { executePanelCommand } from '../commands/panel';
+import { executeSettingsCommand } from '../commands/settings';
 import { executeSetupCommand } from '../commands/setup';
+import { executeVoiceCommand } from '../commands/voice';
 import {
   applyChannelPrivacy,
-  grantOwnerPermissions,
   loadActiveTempChannel,
   loadGuildSettings,
-  revokeOwnerPermissions,
   saveUserCreatorPreset,
+  transferTempChannelOwnership,
   type ActiveTempChannelRecord,
   type GuildSettingsRecord,
   type UserCreatorPresetRecord,
@@ -179,28 +181,6 @@ function createTextModal(
     .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
 }
 
-async function transferOwnership(
-  context: ControlContext,
-  database: BotDatabase,
-  newOwnerId: string
-): Promise<void> {
-  const oldOwnerId = context.active.owner_id;
-  await revokeOwnerPermissions(context.channel, oldOwnerId);
-  try {
-    await grantOwnerPermissions(context.channel, newOwnerId);
-    const result = database.raw
-      .prepare('UPDATE active_temp_channels SET owner_id = ? WHERE channel_id = ? AND owner_id = ?')
-      .run(newOwnerId, context.channel.id, oldOwnerId);
-    if (result.changes !== 1) {
-      throw new Error('Temporary channel ownership changed concurrently.');
-    }
-  } catch (error) {
-    await revokeOwnerPermissions(context.channel, newOwnerId);
-    await grantOwnerPermissions(context.channel, oldOwnerId);
-    throw error;
-  }
-}
-
 async function handleButton(
   interaction: ButtonInteraction,
   database: BotDatabase,
@@ -288,7 +268,12 @@ async function handleButton(
   await interaction.deferReply({ ephemeral: true });
 
   if (action === 'claim') {
-    await transferOwnership(context, database, context.member.id);
+    await transferTempChannelOwnership(
+      database,
+      channel,
+      context.active.owner_id,
+      context.member.id
+    );
     await sendSuccess(interaction, localized(locale, 'ownerClaimed'));
     return;
   }
@@ -432,22 +417,7 @@ async function handleRegionSelection(
   }
 
   const region = interaction.values[0];
-  const allowedRegions = new Set([
-    'automatic',
-    'brazil',
-    'hongkong',
-    'india',
-    'japan',
-    'rotterdam',
-    'singapore',
-    'southafrica',
-    'sydney',
-    'us-central',
-    'us-east',
-    'us-south',
-    'us-west'
-  ]);
-  if (!region || !allowedRegions.has(region)) {
+  if (!region || !isVoiceRegion(region)) {
     await sendError(interaction, localized(context.locale, 'errorGeneric'));
     return;
   }
@@ -536,7 +506,12 @@ async function handleUserSelection(
       await sendSuccess(interaction, localized(context.locale, 'kicked'));
       return;
     case 'transfer':
-      await transferOwnership(context, database, target.id);
+      await transferTempChannelOwnership(
+        database,
+        context.channel,
+        context.active.owner_id,
+        target.id
+      );
       await sendSuccess(interaction, localized(context.locale, 'ownerTransferred'));
       return;
     default:
@@ -555,6 +530,10 @@ async function dispatchInteraction(
       await executeSetupCommand(interaction, database, log);
     } else if (interaction.commandName === 'panel') {
       await executePanelCommand(interaction, database);
+    } else if (interaction.commandName === 'voice') {
+      await executeVoiceCommand(interaction, database, engine);
+    } else if (interaction.commandName === 'settings') {
+      await executeSettingsCommand(interaction, database);
     } else {
       await interaction.reply({
         content: t(getInteractionLocale(interaction, database), 'errorGeneric'),

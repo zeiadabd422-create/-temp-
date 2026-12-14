@@ -1,12 +1,31 @@
 import BetterSqlite3 from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { isValidPanelColor } from '../core/panelAppearance';
+import {
+  isValidPanelColor,
+  normalizePanelMediaUrl
+} from '../core/panelAppearance';
+import { isValidVoiceLimit, normalizeVoiceName } from '../core/voice';
 
 export interface PanelAppearance {
   panel_color: string | null;
   panel_title: string | null;
   panel_description: string | null;
+  panel_image_url: string | null;
+  panel_thumbnail_url: string | null;
+}
+
+export interface GuildConfigurationChanges {
+  default_locale?: 'en' | 'ar';
+  allow_rename?: boolean;
+  recover_owner_settings?: boolean;
+  sync_category_perms?: boolean;
+  access_role_id?: string | null;
+}
+
+export interface CreatorDefaultsChanges {
+  default_name?: string;
+  default_limit?: number;
 }
 
 const schema = `
@@ -16,6 +35,8 @@ const schema = `
     panel_color TEXT DEFAULT NULL,
     panel_title TEXT,
     panel_description TEXT,
+    panel_image_url TEXT,
+    panel_thumbnail_url TEXT,
     sync_category_perms INTEGER NOT NULL DEFAULT 1,
     access_role_id TEXT,
     recover_owner_settings INTEGER NOT NULL DEFAULT 1,
@@ -95,7 +116,7 @@ export class BotDatabase {
   readPanelAppearance(guildId: string): PanelAppearance | undefined {
     return this.connection
       .prepare(
-        `SELECT panel_color, panel_title, panel_description
+        `SELECT panel_color, panel_title, panel_description, panel_image_url, panel_thumbnail_url
          FROM guild_settings WHERE guild_id = ?`
       )
       .get(guildId) as PanelAppearance | undefined;
@@ -105,20 +126,33 @@ export class BotDatabase {
     guildId: string,
     changes: Partial<PanelAppearance>
   ): void {
+    const normalizedChanges = { ...changes };
     if (
-      changes.panel_color !== undefined &&
-      changes.panel_color !== null &&
-      !isValidPanelColor(changes.panel_color)
+      normalizedChanges.panel_color !== undefined &&
+      normalizedChanges.panel_color !== null &&
+      !isValidPanelColor(normalizedChanges.panel_color)
     ) {
       throw new Error('Panel color must be a six-digit hex color or null.');
+    }
+    for (const field of ['panel_image_url', 'panel_thumbnail_url'] as const) {
+      const url = normalizedChanges[field];
+      if (url !== undefined && url !== null) {
+        const normalizedUrl = normalizePanelMediaUrl(url);
+        if (!normalizedUrl) {
+          throw new Error('Panel media URLs must use HTTPS and be valid URLs.');
+        }
+        normalizedChanges[field] = normalizedUrl;
+      }
     }
 
     const fields: Array<keyof PanelAppearance> = [
       'panel_color',
       'panel_title',
-      'panel_description'
+      'panel_description',
+      'panel_image_url',
+      'panel_thumbnail_url'
     ];
-    const updates = fields.filter((field) => changes[field] !== undefined);
+    const updates = fields.filter((field) => normalizedChanges[field] !== undefined);
     if (updates.length === 0) {
       return;
     }
@@ -133,7 +167,7 @@ export class BotDatabase {
       .run(guildId, now);
 
     const assignments = updates.map((field) => `${field} = ?`);
-    const values = updates.map((field) => changes[field]);
+    const values = updates.map((field) => normalizedChanges[field]);
     this.connection
       .prepare(
         `UPDATE guild_settings
@@ -147,8 +181,77 @@ export class BotDatabase {
     this.updatePanelAppearance(guildId, {
       panel_color: null,
       panel_title: null,
-      panel_description: null
+      panel_description: null,
+      panel_image_url: null,
+      panel_thumbnail_url: null
     });
+  }
+
+  updateGuildConfiguration(
+    guildId: string,
+    changes: GuildConfigurationChanges
+  ): void {
+    const columns = {
+      default_locale: changes.default_locale,
+      allow_rename: changes.allow_rename === undefined ? undefined : Number(changes.allow_rename),
+      recover_owner_settings:
+        changes.recover_owner_settings === undefined
+          ? undefined
+          : Number(changes.recover_owner_settings),
+      sync_category_perms:
+        changes.sync_category_perms === undefined
+          ? undefined
+          : Number(changes.sync_category_perms),
+      access_role_id: changes.access_role_id
+    };
+    const updates = Object.entries(columns).filter(([, value]) => value !== undefined);
+    if (updates.length === 0) {
+      return;
+    }
+
+    const now = new Date().toISOString();
+    this.connection
+      .prepare(
+        `INSERT INTO guild_settings (guild_id, updated_at_utc)
+         VALUES (?, ?)
+         ON CONFLICT (guild_id) DO NOTHING`
+      )
+      .run(guildId, now);
+    this.connection
+      .prepare(
+        `UPDATE guild_settings
+         SET ${updates.map(([field]) => `${field} = ?`).join(', ')}, updated_at_utc = ?
+         WHERE guild_id = ?`
+      )
+      .run(...updates.map(([, value]) => value), now, guildId);
+  }
+
+  updateCreatorDefaults(guildId: string, changes: CreatorDefaultsChanges): number {
+    if (
+      changes.default_limit !== undefined &&
+      !isValidVoiceLimit(changes.default_limit)
+    ) {
+      throw new Error('Default voice channel limit must be an integer from 0 to 99.');
+    }
+    if (
+      changes.default_name !== undefined &&
+      normalizeVoiceName(changes.default_name) === undefined
+    ) {
+      throw new Error('Default voice channel name must contain 1 to 100 characters.');
+    }
+
+    const updates = Object.entries(changes).filter(([, value]) => value !== undefined);
+    if (updates.length === 0) {
+      return 0;
+    }
+    const result = this.connection
+      .prepare(
+        `UPDATE creator_channels
+         SET ${updates.map(([field]) => `${field} = ?`).join(', ')}
+         WHERE guild_id = ?`
+      )
+      .run(...updates.map(([, value]) => value), guildId);
+    return result.changes;
   }
 
   private migrateGuildSettings(): void {
@@ -169,6 +272,12 @@ export class BotDatabase {
     if (!columns.some((column) => column.name === 'panel_description')) {
       this.connection.exec('ALTER TABLE guild_settings ADD COLUMN panel_description TEXT');
     }
+    if (!columns.some((column) => column.name === 'panel_image_url')) {
+      this.connection.exec('ALTER TABLE guild_settings ADD COLUMN panel_image_url TEXT');
+    }
+    if (!columns.some((column) => column.name === 'panel_thumbnail_url')) {
+      this.connection.exec('ALTER TABLE guild_settings ADD COLUMN panel_thumbnail_url TEXT');
+    }
 
     const colorColumn = columns.find((column) => column.name === 'panel_color');
     if (colorColumn?.notnull === 1) {
@@ -180,6 +289,8 @@ export class BotDatabase {
             panel_color TEXT DEFAULT NULL,
             panel_title TEXT,
             panel_description TEXT,
+            panel_image_url TEXT,
+            panel_thumbnail_url TEXT,
             sync_category_perms INTEGER NOT NULL DEFAULT 1,
             access_role_id TEXT,
             recover_owner_settings INTEGER NOT NULL DEFAULT 1,
@@ -189,9 +300,11 @@ export class BotDatabase {
           );
           INSERT INTO guild_settings_migrated
             (guild_id, default_locale, panel_color, panel_title, panel_description,
+             panel_image_url, panel_thumbnail_url,
              sync_category_perms, access_role_id, recover_owner_settings, allow_rename,
              voice_chat_interface_enabled, updated_at_utc)
           SELECT guild_id, default_locale, panel_color, panel_title, panel_description,
+                 panel_image_url, panel_thumbnail_url,
                  sync_category_perms, access_role_id, recover_owner_settings, allow_rename,
                  voice_chat_interface_enabled, updated_at_utc
           FROM guild_settings;

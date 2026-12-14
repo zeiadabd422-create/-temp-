@@ -19,6 +19,8 @@ export interface GuildSettingsRecord {
   panel_color: string | null;
   panel_title: string | null;
   panel_description: string | null;
+  panel_image_url: string | null;
+  panel_thumbnail_url: string | null;
   sync_category_perms: number;
   access_role_id: string | null;
   recover_owner_settings: number;
@@ -381,7 +383,9 @@ export class VoiceEngine {
         settings.default_locale,
         settings.panel_color,
         settings.panel_title,
-        settings.panel_description
+        settings.panel_description,
+        settings.panel_image_url,
+        settings.panel_thumbnail_url
       )
     );
     this.database.raw
@@ -667,5 +671,29 @@ export async function revokeOwnerPermissions(
   const overwrite = channel.permissionOverwrites.cache.get(memberId);
   if (overwrite) {
     await overwrite.delete();
+  }
+}
+
+export async function transferTempChannelOwnership(
+  database: BotDatabase,
+  channel: VoiceChannel,
+  oldOwnerId: string,
+  newOwnerId: string
+): Promise<void> {
+  await revokeOwnerPermissions(channel, oldOwnerId);
+  try {
+    await grantOwnerPermissions(channel, newOwnerId);
+    const result = database.raw
+      .prepare(
+        'UPDATE active_temp_channels SET owner_id = ? WHERE channel_id = ? AND owner_id = ?'
+      )
+      .run(newOwnerId, channel.id, oldOwnerId);
+    if (result.changes !== 1) {
+      throw new Error('Temporary channel ownership changed concurrently.');
+    }
+  } catch (error) {
+    await revokeOwnerPermissions(channel, newOwnerId);
+    await grantOwnerPermissions(channel, oldOwnerId);
+    throw error;
   }
 }

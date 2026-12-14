@@ -11,7 +11,11 @@ import {
   type MessageCreateOptions
 } from 'discord.js';
 import { t, type Locale, type TranslationKey } from '../../core/i18n';
-import { parsePanelColor } from '../../core/panelAppearance';
+import {
+  normalizePanelMediaUrl,
+  parsePanelColor
+} from '../../core/panelAppearance';
+import { voiceRegionOptions } from '../../core/voiceRegions';
 import { BotDatabase } from '../../database/db';
 
 export type PanelAction =
@@ -73,12 +77,25 @@ export function createInterfacePanel(
   locale: Locale | string,
   panelColor?: string | null,
   panelTitle?: string | null,
-  panelDescription?: string | null
+  panelDescription?: string | null,
+  panelImageUrl?: string | null,
+  panelThumbnailUrl?: string | null
 ): MessageCreateOptions {
   const embed = new EmbedBuilder()
     .setColor(parsePanelColor(panelColor))
     .setTitle(panelTitle ?? t(locale, 'panelTitle'))
     .setDescription(panelDescription ?? t(locale, 'panelDescription'));
+
+  const imageUrl = panelImageUrl ? normalizePanelMediaUrl(panelImageUrl) : undefined;
+  const thumbnailUrl = panelThumbnailUrl
+    ? normalizePanelMediaUrl(panelThumbnailUrl)
+    : undefined;
+  if (imageUrl) {
+    embed.setImage(imageUrl);
+  }
+  if (thumbnailUrl) {
+    embed.setThumbnail(thumbnailUrl);
+  }
 
   const components = buttonRows.map((actions) =>
     new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -169,7 +186,9 @@ export async function refreshInterfacePanel(
     settings?.default_locale ?? 'en',
     appearance?.panel_color,
     appearance?.panel_title,
-    appearance?.panel_description
+    appearance?.panel_description,
+    appearance?.panel_image_url,
+    appearance?.panel_thumbnail_url
   );
   await message.edit({ embeds: panel.embeds, components: panel.components });
   database.raw
@@ -217,19 +236,10 @@ export function createRegionSelect(
       .setCustomId(`tv:region:${channelId}`)
       .setPlaceholder(t(locale, 'regionLabel'))
       .addOptions(
-        { label: t(locale, 'regionAutomatic'), value: 'automatic' },
-        { label: t(locale, 'regionBrazil'), value: 'brazil' },
-        { label: t(locale, 'regionHongKong'), value: 'hongkong' },
-        { label: t(locale, 'regionIndia'), value: 'india' },
-        { label: t(locale, 'regionJapan'), value: 'japan' },
-        { label: t(locale, 'regionRotterdam'), value: 'rotterdam' },
-        { label: t(locale, 'regionSingapore'), value: 'singapore' },
-        { label: t(locale, 'regionSouthAfrica'), value: 'southafrica' },
-        { label: t(locale, 'regionSydney'), value: 'sydney' },
-        { label: t(locale, 'regionUSCentral'), value: 'us-central' },
-        { label: t(locale, 'regionUSEast'), value: 'us-east' },
-        { label: t(locale, 'regionUSSouth'), value: 'us-south' },
-        { label: t(locale, 'regionUSWest'), value: 'us-west' }
+        ...voiceRegionOptions.map(({ value, label }) => ({
+          label: t(locale, label),
+          value
+        }))
       )
   );
 }

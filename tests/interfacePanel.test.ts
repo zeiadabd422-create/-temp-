@@ -1,6 +1,10 @@
 import { ButtonStyle } from 'discord.js';
 import { describe, expect, it } from 'vitest';
-import { isValidPanelColor, parsePanelColor } from '../src/core/panelAppearance';
+import {
+  isValidPanelColor,
+  isValidPanelMediaUrl,
+  parsePanelColor
+} from '../src/core/panelAppearance';
 import { createInterfacePanel } from '../src/discord/components/interfacePanel';
 
 interface SerializedButton {
@@ -14,6 +18,8 @@ interface SerializedPanel {
     title: string;
     description: string;
     color: number;
+    image?: { url: string };
+    thumbnail?: { url: string };
   }>;
   components: Array<{
     components: SerializedButton[];
@@ -120,5 +126,36 @@ describe('interface panel', () => {
     expect(parsePanelColor('#ff5555')).toBe(0xff5555);
     expect(parsePanelColor('#fff')).toBe(0x2b2d31);
     expect(parsePanelColor(null)).toBe(0x2b2d31);
+  });
+
+  it('renders only valid HTTPS image and thumbnail URLs', () => {
+    const configured = serializePanel(
+      createInterfacePanel(
+        'en',
+        null,
+        null,
+        null,
+        'https://cdn.example.com/panel image.png',
+        'https://cdn.example.com/thumb.png'
+      )
+    );
+    expect(configured.embeds[0]).toMatchObject({
+      image: { url: 'https://cdn.example.com/panel%20image.png' },
+      thumbnail: { url: 'https://cdn.example.com/thumb.png' }
+    });
+
+    const invalid = serializePanel(
+      createInterfacePanel('en', null, null, null, 'http://example.com/image.png', 'invalid')
+    );
+    expect(invalid.embeds[0]).not.toHaveProperty('image');
+    expect(invalid.embeds[0]).not.toHaveProperty('thumbnail');
+  });
+
+  it('rejects insecure, malformed, and credential-bearing media URLs', () => {
+    expect(isValidPanelMediaUrl('https://cdn.example.com/image.png')).toBe(true);
+    expect(isValidPanelMediaUrl('http://cdn.example.com/image.png')).toBe(false);
+    expect(isValidPanelMediaUrl('javascript:alert(1)')).toBe(false);
+    expect(isValidPanelMediaUrl('https://user:pass@cdn.example.com/image.png')).toBe(false);
+    expect(isValidPanelMediaUrl('not a url')).toBe(false);
   });
 });

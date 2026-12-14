@@ -24,7 +24,9 @@ describe('panel appearance persistence', () => {
     database.updatePanelAppearance('guild-123', {
       panel_color: '#ff5555',
       panel_title: 'Custom title',
-      panel_description: 'Custom description'
+      panel_description: 'Custom description',
+      panel_image_url: 'https://cdn.example.com/panel image.png',
+      panel_thumbnail_url: 'https://cdn.example.com/thumb.png'
     });
     database.close();
 
@@ -32,24 +34,36 @@ describe('panel appearance persistence', () => {
     expect(reopened.readPanelAppearance('guild-123')).toEqual({
       panel_color: '#ff5555',
       panel_title: 'Custom title',
-      panel_description: 'Custom description'
+      panel_description: 'Custom description',
+      panel_image_url: 'https://cdn.example.com/panel%20image.png',
+      panel_thumbnail_url: 'https://cdn.example.com/thumb.png'
     });
 
     reopened.updatePanelAppearance('guild-123', { panel_title: null });
+    reopened.updatePanelAppearance('guild-123', { panel_image_url: null });
     expect(reopened.readPanelAppearance('guild-123')).toEqual({
       panel_color: '#ff5555',
       panel_title: null,
-      panel_description: 'Custom description'
+      panel_description: 'Custom description',
+      panel_image_url: null,
+      panel_thumbnail_url: 'https://cdn.example.com/thumb.png'
     });
     reopened.resetPanelAppearance('guild-123');
     expect(reopened.readPanelAppearance('guild-123')).toEqual({
       panel_color: null,
       panel_title: null,
-      panel_description: null
+      panel_description: null,
+      panel_image_url: null,
+      panel_thumbnail_url: null
     });
     expect(() =>
       reopened.updatePanelAppearance('guild-123', { panel_color: 'not-a-color' })
     ).toThrow('Panel color must be a six-digit hex color or null.');
+    expect(() =>
+      reopened.updatePanelAppearance('guild-123', {
+        panel_image_url: 'http://cdn.example.com/image.png'
+      })
+    ).toThrow('Panel media URLs must use HTTPS and be valid URLs.');
 
     reopened.close();
   });
@@ -90,7 +104,9 @@ describe('panel appearance persistence', () => {
     expect(migrated.readPanelAppearance('guild-legacy')).toEqual({
       panel_color: '#5865F2',
       panel_title: null,
-      panel_description: null
+      panel_description: null,
+      panel_image_url: null,
+      panel_thumbnail_url: null
     });
     expect(
       (migrated.raw.pragma('table_info(guild_settings)') as Array<{
@@ -102,6 +118,13 @@ describe('panel appearance persistence', () => {
       (migrated.raw.pragma('table_info(creator_channels)') as Array<{ name: string }>)
         .some((column) => column.name === 'interface_message_id')
     ).toBe(true);
+    const migratedSettingsColumns = migrated.raw.pragma(
+      'table_info(guild_settings)'
+    ) as Array<{ name: string; notnull: number }>;
+    expect(migratedSettingsColumns.find(({ name }) => name === 'panel_image_url')?.notnull).toBe(0);
+    expect(
+      migratedSettingsColumns.find(({ name }) => name === 'panel_thumbnail_url')?.notnull
+    ).toBe(0);
     migrated.resetPanelAppearance('guild-legacy');
     expect(migrated.readPanelAppearance('guild-legacy')?.panel_color).toBeNull();
     migrated.close();

@@ -152,7 +152,9 @@ export async function executeSetupCommand(
         locale,
         appearance?.panel_color,
         appearance?.panel_title,
-        appearance?.panel_description
+        appearance?.panel_description,
+        appearance?.panel_image_url,
+        appearance?.panel_thumbnail_url
       )
     );
     database.raw
