@@ -34,12 +34,26 @@ export type PanelAction =
   | 'delete';
 
 const buttonRows: ReadonlyArray<ReadonlyArray<PanelAction>> = [
-  ['name', 'limit', 'privacy'],
-  ['trust', 'untrust'],
-  ['block', 'unblock', 'kick'],
-  ['claim', 'transfer'],
-  ['region', 'chat', 'delete']
+  ['name', 'limit', 'privacy', 'chat'],
+  ['trust', 'untrust', 'block', 'unblock', 'kick'],
+  ['claim', 'transfer', 'delete']
 ];
+
+const buttonEmojis: Record<PanelAction, string> = {
+  name: '✏️',
+  limit: '👥',
+  privacy: '🔒',
+  trust: '✅',
+  untrust: '➖',
+  block: '🚫',
+  unblock: '🔓',
+  kick: '🚪',
+  claim: '👑',
+  transfer: '🔁',
+  region: '🌐',
+  chat: '💬',
+  delete: '🗑️'
+};
 
 const buttonLabels: Record<PanelAction, TranslationKey> = {
   name: 'btnName',
@@ -65,8 +79,8 @@ const buttonStyles: Record<PanelAction, ButtonStyle> = {
   untrust: ButtonStyle.Secondary,
   block: ButtonStyle.Danger,
   unblock: ButtonStyle.Secondary,
-  kick: ButtonStyle.Danger,
-  claim: ButtonStyle.Secondary,
+  kick: ButtonStyle.Secondary,
+  claim: ButtonStyle.Primary,
   transfer: ButtonStyle.Secondary,
   region: ButtonStyle.Secondary,
   chat: ButtonStyle.Secondary,
@@ -103,6 +117,7 @@ export function createInterfacePanel(
         new ButtonBuilder()
           .setCustomId(`tv:${action}`)
           .setLabel(t(locale, buttonLabels[action]))
+          .setEmoji(buttonEmojis[action])
           .setStyle(buttonStyles[action])
       )
     )

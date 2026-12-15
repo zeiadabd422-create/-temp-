@@ -11,7 +11,7 @@
   "activityOwnershipTransferred": "<@{{actor}}> transferred <#{{channel}}> to <@{{member}}> · {{timestamp}}",
   "errorGeneric": "Something went wrong. Please try again.",
   "panelTitle": "Temporary voice controls",
-  "panelDescription": "Choose an action to manage your temporary voice channel.",
+  "panelDescription": "Use the controls below to manage your temporary voice room.",
   "btnName": "Name",
   "btnLimit": "Limit",
   "btnPrivacy": "Privacy",

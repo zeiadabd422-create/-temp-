@@ -11,7 +11,7 @@
   "activityOwnershipTransferred": "نقل <@{{actor}}> ملكية <#{{channel}}> إلى <@{{member}}> · {{timestamp}}",
   "errorGeneric": "حدث خطأ ما. يُرجى المحاولة مرة أخرى.",
   "panelTitle": "عناصر التحكم بالصوت المؤقت",
-  "panelDescription": "اختر إجراءً لإدارة قناتك الصوتية المؤقتة.",
+  "panelDescription": "استخدم الأزرار أدناه لإدارة غرفتك الصوتية المؤقتة.",
   "btnName": "الاسم",
   "btnLimit": "الحد",
   "btnPrivacy": "الخصوصية",

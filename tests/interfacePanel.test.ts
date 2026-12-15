@@ -11,6 +11,7 @@ interface SerializedButton {
   custom_id: string;
   label: string;
   style: ButtonStyle;
+  emoji: { name: string };
 }
 
 interface SerializedPanel {
@@ -31,38 +32,48 @@ function serializePanel(panel: ReturnType<typeof createInterfacePanel>): Seriali
 }
 
 describe('interface panel', () => {
-  it('uses the exact five-row button order, IDs, and styles', () => {
+  it('uses the three-row button order, IDs, emojis, and styles', () => {
     const panel = serializePanel(createInterfacePanel('ar'));
 
-    expect(panel.components).toHaveLength(5);
+    expect(panel.components).toHaveLength(3);
     expect(
       panel.components.map((row) =>
-        row.components.map(({ custom_id, label, style }) => ({ custom_id, label, style }))
+        row.components.map(({ custom_id, label, style, emoji }) => ({
+          custom_id,
+          label,
+          style,
+          emoji: emoji.name
+        }))
       )
     ).toEqual([
       [
-        { custom_id: 'tv:name', label: 'الاسم', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:limit', label: 'الحد', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:privacy', label: 'الخصوصية', style: ButtonStyle.Secondary }
+        { custom_id: 'tv:name', label: 'الاسم', style: ButtonStyle.Secondary, emoji: '✏️' },
+        { custom_id: 'tv:limit', label: 'الحد', style: ButtonStyle.Secondary, emoji: '👥' },
+        { custom_id: 'tv:privacy', label: 'الخصوصية', style: ButtonStyle.Secondary, emoji: '🔒' },
+        { custom_id: 'tv:chat', label: 'الدردشة', style: ButtonStyle.Secondary, emoji: '💬' }
       ],
       [
-        { custom_id: 'tv:trust', label: 'سماح', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:untrust', label: 'إلغاء السماح', style: ButtonStyle.Secondary }
+        { custom_id: 'tv:trust', label: 'سماح', style: ButtonStyle.Secondary, emoji: '✅' },
+        { custom_id: 'tv:untrust', label: 'إلغاء السماح', style: ButtonStyle.Secondary, emoji: '➖' },
+        { custom_id: 'tv:block', label: 'حظر', style: ButtonStyle.Danger, emoji: '🚫' },
+        { custom_id: 'tv:unblock', label: 'إلغاء الحظر', style: ButtonStyle.Secondary, emoji: '🔓' },
+        { custom_id: 'tv:kick', label: 'إخراج', style: ButtonStyle.Secondary, emoji: '🚪' }
       ],
       [
-        { custom_id: 'tv:block', label: 'حظر', style: ButtonStyle.Danger },
-        { custom_id: 'tv:unblock', label: 'إلغاء الحظر', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:kick', label: 'إخراج', style: ButtonStyle.Danger }
-      ],
-      [
-        { custom_id: 'tv:claim', label: 'استلام الملكية', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:transfer', label: 'نقل الملكية', style: ButtonStyle.Secondary }
-      ],
-      [
-        { custom_id: 'tv:region', label: 'المنطقة', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:chat', label: 'الدردشة', style: ButtonStyle.Secondary },
-        { custom_id: 'tv:delete', label: 'حذف', style: ButtonStyle.Danger }
+        { custom_id: 'tv:claim', label: 'استلام الملكية', style: ButtonStyle.Primary, emoji: '👑' },
+        { custom_id: 'tv:transfer', label: 'نقل الملكية', style: ButtonStyle.Secondary, emoji: '🔁' },
+        { custom_id: 'tv:delete', label: 'حذف', style: ButtonStyle.Danger, emoji: '🗑️' }
       ]
+    ]);
+
+    expect(
+      serializePanel(createInterfacePanel('en')).components.map((row) =>
+        row.components.map(({ label }) => label)
+      )
+    ).toEqual([
+      ['Name', 'Limit', 'Privacy', 'Chat'],
+      ['Trust', 'Untrust', 'Block', 'Unblock', 'Kick'],
+      ['Claim', 'Transfer', 'Delete']
     ]);
   });
 
@@ -73,11 +84,11 @@ describe('interface panel', () => {
 
     expect(arabic.embeds[0]).toMatchObject({
       title: 'عناصر التحكم بالصوت المؤقت',
-      description: 'اختر إجراءً لإدارة قناتك الصوتية المؤقتة.'
+      description: 'استخدم الأزرار أدناه لإدارة غرفتك الصوتية المؤقتة.'
     });
     expect(english.embeds[0]).toMatchObject({
       title: 'Temporary voice controls',
-      description: 'Choose an action to manage your temporary voice channel.'
+      description: 'Use the controls below to manage your temporary voice room.'
     });
     expect(fallback.embeds[0]).toMatchObject({
       title: english.embeds[0]?.title,
@@ -116,7 +127,7 @@ describe('interface panel', () => {
     });
     expect(descriptionReset.embeds[0]).toMatchObject({
       title: 'Custom title',
-      description: 'Choose an action to manage your temporary voice channel.'
+      description: 'Use the controls below to manage your temporary voice room.'
     });
   });
 
