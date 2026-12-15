@@ -661,7 +661,10 @@ export function registerInteractionCreate(
 
       if (interaction.isRepliable()) {
         try {
-          await sendError(interaction, t('en', 'errorGeneric'));
+          await sendError(
+            interaction,
+            t(getInteractionLocale(interaction, database), 'errorGeneric')
+          );
         } catch (replyError) {
           log.error('Failed to send an interaction error response.', {
             interactionId: interaction.id,

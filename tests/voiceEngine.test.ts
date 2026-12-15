@@ -438,7 +438,18 @@ describe('voice engine helpers', () => {
       const botAllow = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
         PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
       const channel = {
-        guild: { roles: { everyone: { id: 'guild-1' } } },
+        guild: {
+          id: 'guild-1',
+          roles: {
+            everyone: { id: 'guild-1' },
+            cache: new Map(
+              accessRoleId
+                ? [[accessRoleId, { id: accessRoleId, managed: false }]]
+                : []
+            ),
+            fetch: vi.fn()
+          }
+        },
         parent: null,
         client: { user: { id: 'bot-1' } },
         permissionOverwrites: {
@@ -535,6 +546,212 @@ describe('voice engine helpers', () => {
     }>;
     const everyone = overwrites.find(({ id }) => id === 'guild-1');
     expect((everyone?.deny ?? 0n) & staleDeny).toBe(0n);
+  });
+
+  it('clears a deleted access role and retries privacy overwrites without it', async () => {
+    database = new BotDatabase(':memory:');
+    database.updateGuildConfiguration('guild-1', { access_role_id: 'deleted-role' });
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-role-repair', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const set = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Unknown Role'), { code: 10011 }))
+      .mockResolvedValue(undefined);
+    const botAllow = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+      PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+    const guild = {
+      id: 'guild-1',
+      roles: {
+        everyone: { id: 'guild-1' },
+        cache: new Map([['deleted-role', { id: 'deleted-role', managed: false }]]),
+        fetch: vi.fn()
+      }
+    };
+    const channel = {
+      id: 'temp-role-repair',
+      guild,
+      parent: null,
+      client: { user: { id: 'bot-1' } },
+      permissionOverwrites: {
+        cache: new Map([['bot-1', {
+          id: 'bot-1',
+          type: 1,
+          allow: {
+            bitfield: botAllow,
+            has: (permission: bigint) => (botAllow & permission) !== 0n
+          },
+          deny: { bitfield: 0n }
+        }]]),
+        set
+      }
+    } as unknown as VoiceChannel;
+
+    await applyChannelPrivacy(
+      channel,
+      { sync_category_perms: 0, access_role_id: 'deleted-role' } as GuildSettingsRecord,
+      'hidden',
+      undefined,
+      'owner-1',
+      { database, expectedOwnerId: 'owner-1' }
+    );
+
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(set.mock.calls[1]?.[0]).not.toContainEqual(
+      expect.objectContaining({ id: 'deleted-role' })
+    );
+    expect(
+      database.raw
+        .prepare('SELECT access_role_id FROM guild_settings WHERE guild_id = ?')
+        .get('guild-1')
+    ).toEqual({ access_role_id: null });
+  });
+
+  it('clears a missing configured access role before applying privacy', async () => {
+    database = new BotDatabase(':memory:');
+    database.updateGuildConfiguration('guild-1', { access_role_id: 'missing-role' });
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-missing-role', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const fetch = vi.fn().mockRejectedValue(
+      Object.assign(new Error('Unknown Role'), { code: 10011 })
+    );
+    const set = vi.fn().mockResolvedValue(undefined);
+    const botPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+      PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+    const channel = {
+      id: 'temp-missing-role',
+      guild: {
+        id: 'guild-1',
+        roles: {
+          everyone: { id: 'guild-1' },
+          cache: new Map(),
+          fetch
+        }
+      },
+      client: { user: { id: 'bot-1' } },
+      permissionOverwrites: {
+        cache: new Map([['bot-1', {
+          id: 'bot-1',
+          allow: {
+            bitfield: botPermissions,
+            has: (permission: bigint) => (botPermissions & permission) !== 0n
+          },
+          deny: { bitfield: 0n }
+        }]]),
+        set
+      }
+    } as unknown as VoiceChannel;
+
+    await applyChannelPrivacy(
+      channel,
+      { sync_category_perms: 0, access_role_id: 'missing-role' } as GuildSettingsRecord,
+      'locked',
+      undefined,
+      'owner-1',
+      { database, expectedOwnerId: 'owner-1' }
+    );
+
+    expect(fetch).toHaveBeenCalledWith('missing-role');
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[0]).not.toContainEqual(
+      expect.objectContaining({ id: 'missing-role' })
+    );
+    expect(
+      database.raw
+        .prepare('SELECT access_role_id FROM guild_settings WHERE guild_id = ?')
+        .get('guild-1')
+    ).toEqual({ access_role_id: null });
+  });
+
+  it('rolls back permission overwrites if a transfer target leaves before commit', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-transfer-target', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const voiceStates = new Map<string, { id: string; channelId: string; member: { user: { bot: false } } }>([
+      ['owner-1', { id: 'owner-1', channelId: 'temp-transfer-target', member: { user: { bot: false } } }],
+      ['owner-2', { id: 'owner-2', channelId: 'temp-transfer-target', member: { user: { bot: false } } }]
+    ]);
+    const guild = {
+      id: 'guild-1',
+      voiceStates: { cache: voiceStates },
+      members: { cache: new Map() },
+      channels: { cache: new Map() }
+    } as unknown as Guild;
+    const botPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+      PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+    const overwriteSnapshot = [
+      {
+        id: 'owner-1',
+        type: 1,
+        allow: PermissionFlagsBits.ViewChannel,
+        deny: 0n
+      },
+      { id: 'bot-1', type: 1, allow: botPermissions, deny: 0n }
+    ];
+    const edit = vi.fn(async (memberId: string) => {
+      if (memberId === 'owner-2') {
+        voiceStates.delete('owner-2');
+      }
+    });
+    const set = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      id: 'temp-transfer-target',
+      guild,
+      client: { user: { id: 'bot-1' } },
+      permissionOverwrites: {
+        cache: new Map([
+          ['owner-1', {
+            id: 'owner-1',
+            type: 1,
+            allow: { bitfield: PermissionFlagsBits.ViewChannel },
+            deny: { bitfield: 0n }
+          }],
+          ['bot-1', {
+            id: 'bot-1',
+            type: 1,
+            allow: {
+              bitfield: botPermissions,
+              has: (permission: bigint) => (botPermissions & permission) !== 0n
+            },
+            deny: { bitfield: 0n }
+          }]
+        ]),
+        edit,
+        set
+      }
+    } as unknown as VoiceChannel;
+
+    await expect(
+      transferTempChannelOwnership(
+        database,
+        channel,
+        'owner-1',
+        'owner-2',
+        'ownershipTransferred',
+        true
+      )
+    ).rejects.toThrow('no longer eligible');
+
+    expect(set).toHaveBeenCalledOnce();
+    expect(set).toHaveBeenCalledWith(overwriteSnapshot);
+    expect(
+      database.raw
+        .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
+        .get(channel.id)
+    ).toEqual({ owner_id: 'owner-1' });
   });
 
   it('reapplies complete category overwrite bases while layering privacy and owner/bot access', async () => {
@@ -661,6 +878,140 @@ describe('voice engine helpers', () => {
     ).toBeUndefined();
     expect(logLines.some((line) => line.includes('Removed a temporary channel record'))).toBe(true);
   });
+
+    it('cancels empty-channel deletion when a join arrives during permission repair', async () => {
+      database = new BotDatabase(':memory:');
+      database.raw
+        .prepare(
+          `INSERT INTO active_temp_channels
+            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+           VALUES ('temp-delete-race', 'guild-1', 'creator-1', 'owner-1', ?)`
+        )
+        .run(new Date().toISOString());
+      const guild = {
+        id: 'guild-1',
+        voiceStates: { cache: new Map() },
+        members: { cache: new Map() },
+        channels: { cache: new Map() }
+      } as unknown as Guild;
+      let releaseRepair!: () => void;
+      const repairGate = new Promise<void>((resolve) => {
+        releaseRepair = resolve;
+      });
+      const edit = vi.fn(() => repairGate);
+      const deleteChannel = vi.fn().mockResolvedValue(undefined);
+      const channel = {
+        id: 'temp-delete-race',
+        type: ChannelType.GuildVoice,
+        guild,
+        client: { user: { id: 'bot-1' } },
+        permissionOverwrites: { cache: new Map(), edit },
+        delete: deleteChannel
+      } as unknown as VoiceChannel;
+      const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+      const leaving = {
+        id: 'leaver',
+        channelId: channel.id,
+        guild,
+        channel,
+        member: { user: { bot: false } }
+      } as unknown as VoiceState;
+      const disconnected = {
+        id: 'leaver',
+        channelId: null,
+        guild,
+        channel: null,
+        member: null
+      } as unknown as VoiceState;
+
+      const deletion = engine.handleVoiceStateUpdate(leaving, disconnected);
+      await vi.waitFor(() => expect(edit).toHaveBeenCalledOnce());
+
+      const joiningMember = {
+        id: 'joiner',
+        user: { bot: false }
+      } as unknown as GuildMember;
+      await engine.handleVoiceStateUpdate(
+        {
+          id: 'joiner',
+          channelId: null,
+          guild,
+          channel: null,
+          member: null
+        } as unknown as VoiceState,
+        {
+          id: 'joiner',
+          channelId: channel.id,
+          guild,
+          channel,
+          member: joiningMember
+        } as unknown as VoiceState
+      );
+      releaseRepair();
+      await deletion;
+
+      expect(deleteChannel).not.toHaveBeenCalled();
+      expect(
+        database.raw
+          .prepare('SELECT channel_id FROM active_temp_channels WHERE channel_id = ?')
+          .get(channel.id)
+      ).toEqual({ channel_id: channel.id });
+    });
+
+    it('still immediately deletes an empty tracked channel after permission repair', async () => {
+      database = new BotDatabase(':memory:');
+      database.raw
+        .prepare(
+          `INSERT INTO active_temp_channels
+            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+           VALUES ('temp-delete-empty', 'guild-1', 'creator-1', 'owner-1', ?)`
+        )
+        .run(new Date().toISOString());
+      const guild = {
+        id: 'guild-1',
+        voiceStates: { cache: new Map() },
+        members: { cache: new Map() },
+        channels: { cache: new Map() }
+      } as unknown as Guild;
+      const botPermissions = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+        PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+      const deleteChannel = vi.fn().mockResolvedValue(undefined);
+      const channel = {
+        id: 'temp-delete-empty',
+        type: ChannelType.GuildVoice,
+        guild,
+        client: { user: { id: 'bot-1' } },
+        permissionOverwrites: {
+          cache: new Map([['bot-1', {
+            id: 'bot-1',
+            allow: {
+              has: (permission: bigint) => (botPermissions & permission) !== 0n
+            }
+          }]])
+        },
+        delete: deleteChannel
+      } as unknown as VoiceChannel;
+      const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+      await engine.handleVoiceStateUpdate(
+        {
+          id: 'leaver',
+          channelId: channel.id,
+          guild,
+          channel,
+          member: { user: { bot: false } }
+        } as unknown as VoiceState,
+        {
+          id: 'leaver',
+          channelId: null,
+          guild,
+          channel: null,
+          member: null
+        } as unknown as VoiceState
+      );
+
+      expect(deleteChannel).toHaveBeenCalledOnce();
+    });
 
   it('toggles only the current channel control panel and preserves guild defaults', async () => {
     database = new BotDatabase(':memory:');

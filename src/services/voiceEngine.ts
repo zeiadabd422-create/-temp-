@@ -506,96 +506,138 @@ export async function applyChannelPrivacy(
       }
     }
     const everyoneId = channel.guild.roles.everyone.id;
-    const accessRoleId = settings.access_role_id;
+    let accessRoleId = settings.access_role_id;
+    const clearConfiguredAccessRole = (roleId: string): void => {
+      if (!mutationGuard) {
+        throw new Error('Database access is required to clear an invalid voice access role.');
+      }
+      mutationGuard.database.updateGuildConfiguration(channel.guild.id, {
+        access_role_id: null
+      });
+      defaultLogger.warn('Cleared an invalid temporary voice access role.', {
+        guildId: channel.guild.id,
+        roleId
+      });
+    };
+    if (accessRoleId) {
+      let accessRole = channel.guild.roles.cache.get(accessRoleId) ?? null;
+      try {
+        accessRole ??= await channel.guild.roles.fetch(accessRoleId);
+      } catch (error) {
+        if (!hasDiscordErrorCode(error, 10011)) {
+          throw error;
+        }
+        accessRole = null;
+      }
+      if (!accessRole || accessRole.id === channel.guild.id || accessRole.managed) {
+        const invalidRoleId = accessRoleId;
+        clearConfiguredAccessRole(invalidRoleId);
+        accessRoleId = null;
+      }
+    }
     const botId = channel.client.user?.id;
     if (!botId) {
       throw new Error('Discord client user is unavailable while updating a temporary channel.');
     }
     await ensureBotChannelPermissions(channel);
 
-    const layers = categoryOverwriteLayers(
-      channel.parent?.type === ChannelType.GuildCategory ? channel.parent : null,
-      settings.sync_category_perms === 1
-    );
-    const hasCategoryEveryoneOverwrite = layers.has(everyoneId);
-    for (const current of channel.permissionOverwrites.cache.values()) {
-      if (!layers.has(current.id)) {
-        layers.set(current.id, {
-          id: current.id,
-          type: current.type,
-          allow: current.allow.bitfield,
-          deny: current.deny.bitfield
+    const buildOverwrites = (roleId: string | null): OverwriteResolvable[] => {
+      const layers = categoryOverwriteLayers(
+        channel.parent?.type === ChannelType.GuildCategory ? channel.parent : null,
+        settings.sync_category_perms === 1
+      );
+      const hasCategoryEveryoneOverwrite = layers.has(everyoneId);
+      for (const current of channel.permissionOverwrites.cache.values()) {
+        if (!layers.has(current.id)) {
+          layers.set(current.id, {
+            id: current.id,
+            type: current.type,
+            allow: current.allow.bitfield,
+            deny: current.deny.bitfield
+          });
+        }
+      }
+      if (!layers.has(everyoneId)) {
+        layers.set(everyoneId, {
+          id: everyoneId,
+          type: OverwriteType.Role,
+          allow: 0n,
+          deny: 0n
         });
       }
-    }
-    if (!layers.has(everyoneId)) {
-      layers.set(everyoneId, {
-        id: everyoneId,
-        type: OverwriteType.Role,
-        allow: 0n,
-        deny: 0n
-      });
-    }
-    if (accessRoleId && !layers.has(accessRoleId)) {
-      layers.set(accessRoleId, {
-        id: accessRoleId,
-        type: OverwriteType.Role,
-        allow: 0n,
-        deny: 0n
-      });
-    }
+      if (roleId && !layers.has(roleId)) {
+        layers.set(roleId, {
+          id: roleId,
+          type: OverwriteType.Role,
+          allow: 0n,
+          deny: 0n
+        });
+      }
 
-    if (privacy === 'public') {
-      if (accessRoleId) {
+      if (privacy === 'public') {
+        if (roleId) {
+          applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
+            ViewChannel: false,
+            Connect: false
+          });
+        } else if (
+          settings.sync_category_perms !== 1 ||
+          !hasCategoryEveryoneOverwrite
+        ) {
+          applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
+            ViewChannel: null,
+            Connect: null
+          });
+        }
+      } else if (privacy === 'locked') {
+        applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
+          ...(roleId ? { ViewChannel: false } : {}),
+          Connect: false
+        });
+      } else if (privacy === 'hidden') {
         applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
           ViewChannel: false,
           Connect: false
         });
-      } else if (
-        settings.sync_category_perms !== 1 ||
-        !hasCategoryEveryoneOverwrite
-      ) {
-        applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
-          ViewChannel: null,
-          Connect: null
+      }
+
+      if (roleId) {
+        applyPermissionLayer(layers, roleId, OverwriteType.Role, {
+          ViewChannel: privacy === 'hidden' ? false : true,
+          Connect: privacy === 'public'
         });
       }
-    } else if (privacy === 'locked') {
-      applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
-        ...(accessRoleId ? { ViewChannel: false } : {}),
-        Connect: false
-      });
-    } else if (privacy === 'hidden') {
-      applyPermissionLayer(layers, everyoneId, OverwriteType.Role, {
-        ViewChannel: false,
-        Connect: false
-      });
-    }
-
-    if (accessRoleId) {
-      applyPermissionLayer(layers, accessRoleId, OverwriteType.Role, {
-        ViewChannel: privacy === 'hidden' ? false : true,
-        Connect: privacy === 'public'
-      });
-    }
-    if (ownerId) {
-      applyPermissionLayer(layers, ownerId, OverwriteType.Member, {
+      if (ownerId) {
+        applyPermissionLayer(layers, ownerId, OverwriteType.Member, {
+          ViewChannel: true,
+          Connect: true,
+          SendMessages: true,
+          ReadMessageHistory: true
+        });
+      }
+      applyPermissionLayer(layers, botId, OverwriteType.Member, {
         ViewChannel: true,
         Connect: true,
+        ManageChannels: true,
+        MoveMembers: true,
         SendMessages: true,
-        ReadMessageHistory: true
+        ReadMessageHistory: true,
+        EmbedLinks: true
       });
+      return [...layers.values()];
+    };
+
+    try {
+      await channel.permissionOverwrites.set(buildOverwrites(accessRoleId));
+    } catch (error) {
+      if (!accessRoleId || !hasDiscordErrorCode(error, 10011)) {
+        throw error;
+      }
+      const invalidRoleId = accessRoleId;
+      clearConfiguredAccessRole(invalidRoleId);
+      accessRoleId = null;
+      await channel.permissionOverwrites.set(buildOverwrites(accessRoleId));
     }
-    applyPermissionLayer(layers, botId, OverwriteType.Member, {
-      ViewChannel: true,
-      Connect: true,
-      ManageChannels: true,
-      MoveMembers: true,
-      SendMessages: true,
-      ReadMessageHistory: true,
-      EmbedLinks: true
-    });
-    await channel.permissionOverwrites.set([...layers.values()]);
     onApplied?.();
   });
 }
@@ -606,6 +648,9 @@ export class VoiceEngine {
   private readonly renameHistory = new Map<string, number[]>();
   private readonly deletionFailures = new Map<string, number>();
   private readonly ownerAbsentSince = new Map<string, number>();
+  private readonly activeJoins = new Map<string, number>();
+  private readonly pendingDeletions = new Map<string, number>();
+  private readonly deletionEpochs = new Map<string, number>();
   private readonly backgroundTasks = new Set<Promise<void>>();
 
   constructor(
@@ -660,9 +705,9 @@ export class VoiceEngine {
         return false;
       }
 
-      recentRenames.push(now);
-      this.renameHistory.set(channel.id, recentRenames);
       await channel.setName(name);
+      recentRenames.push(Date.now());
+      this.renameHistory.set(channel.id, recentRenames);
       onRenamed?.();
       return true;
     });
@@ -672,44 +717,81 @@ export class VoiceEngine {
     this.renameHistory.delete(channelId);
     this.deletionFailures.delete(channelId);
     this.ownerAbsentSince.delete(channelId);
+    this.activeJoins.delete(channelId);
+    this.pendingDeletions.delete(channelId);
+    this.deletionEpochs.delete(channelId);
     botPermissionRepairRetryAfter.delete(channelId);
   }
 
   async handleVoiceStateUpdate(oldState: VoiceState, newState: VoiceState): Promise<void> {
-    if (
-      oldState.channelId &&
-      oldState.channelId !== newState.channelId &&
-      oldState.channel?.type === ChannelType.GuildVoice
-    ) {
-      await this.deleteIfEmpty(oldState.channel.id, oldState.guild, oldState.channel);
-      const previousChannel = loadActiveTempChannel(
-        this.database.raw,
-        oldState.channel.id,
-        oldState.guild.id
+    const isHumanJoin =
+      newState.channelId !== null &&
+      newState.channelId !== oldState.channelId &&
+      newState.channel?.type === ChannelType.GuildVoice &&
+      newState.member !== null &&
+      !newState.member.user.bot;
+    const isTrackedTemporaryJoin =
+      isHumanJoin &&
+      newState.channelId !== null &&
+      Boolean(
+        loadActiveTempChannel(this.database.raw, newState.channelId, newState.guild.id)
       );
-      if (previousChannel?.owner_id === oldState.id) {
-        this.ownerAbsentSince.set(oldState.channel.id, Date.now());
-      }
+    if (isTrackedTemporaryJoin && newState.channelId) {
+      this.activeJoins.set(
+        newState.channelId,
+        (this.activeJoins.get(newState.channelId) ?? 0) + 1
+      );
+      this.deletionEpochs.set(
+        newState.channelId,
+        (this.deletionEpochs.get(newState.channelId) ?? 0) + 1
+      );
     }
 
-    if (
-      newState.channelId &&
-      newState.channel?.type === ChannelType.GuildVoice &&
-      newState.member &&
-      !newState.member.user.bot
-    ) {
-      const active = loadActiveTempChannel(
-        this.database.raw,
-        newState.channelId,
-        newState.guild.id
-      );
-      if (active?.owner_id === newState.id) {
-        this.ownerAbsentSince.delete(newState.channelId);
+    try {
+      if (
+        oldState.channelId &&
+        oldState.channelId !== newState.channelId &&
+        oldState.channel?.type === ChannelType.GuildVoice
+      ) {
+        await this.deleteIfEmpty(oldState.channel.id, oldState.guild, oldState.channel);
+        const previousChannel = loadActiveTempChannel(
+          this.database.raw,
+          oldState.channel.id,
+          oldState.guild.id
+        );
+        if (previousChannel?.owner_id === oldState.id) {
+          this.ownerAbsentSince.set(oldState.channel.id, Date.now());
+        }
       }
-      if (newState.channelId === oldState.channelId) {
-        return;
+
+      if (
+        newState.channelId &&
+        newState.channel?.type === ChannelType.GuildVoice &&
+        newState.member &&
+        !newState.member.user.bot
+      ) {
+        const active = loadActiveTempChannel(
+          this.database.raw,
+          newState.channelId,
+          newState.guild.id
+        );
+        if (active?.owner_id === newState.id) {
+          this.ownerAbsentSince.delete(newState.channelId);
+        }
+        if (newState.channelId === oldState.channelId) {
+          return;
+        }
+        await this.createTemporaryChannel(newState.member, newState.channel);
       }
-      await this.createTemporaryChannel(newState.member, newState.channel);
+    } finally {
+      if (isTrackedTemporaryJoin && newState.channelId) {
+        const remaining = (this.activeJoins.get(newState.channelId) ?? 1) - 1;
+        if (remaining > 0) {
+          this.activeJoins.set(newState.channelId, remaining);
+        } else {
+          this.activeJoins.delete(newState.channelId);
+        }
+      }
     }
   }
 
@@ -1076,46 +1158,62 @@ export class VoiceEngine {
       return;
     }
 
-    await this.withChannelMutation(channelId, async () => {
-      const tracked = loadActiveTempChannel(this.database.raw, channelId, guild.id);
-      if (
-        !tracked ||
-        !shouldDeleteEmptyChannel(
-          true,
-          countHumanVoiceOccupants(guild, channelId)
-        )
-      ) {
-        return false;
-      }
-
-      try {
-        await ensureBotChannelPermissions(channel);
-        await channel.delete('Temporary voice channel is empty');
-      } catch (error) {
-        if (hasDiscordErrorCode(error, 10003)) {
-          this.removeActiveRecord(channelId);
-          this.forgetDeletedChannel(channelId);
-          return true;
+    const deletionEpoch = this.deletionEpochs.get(channelId) ?? 0;
+    this.pendingDeletions.set(
+      channelId,
+      (this.pendingDeletions.get(channelId) ?? 0) + 1
+    );
+    try {
+      await this.withChannelMutation(channelId, async () => {
+        const tracked = loadActiveTempChannel(this.database.raw, channelId, guild.id);
+        const stillEmptyAndPending = (): boolean =>
+          (this.pendingDeletions.get(channelId) ?? 0) > 0 &&
+          (this.deletionEpochs.get(channelId) ?? 0) === deletionEpoch &&
+          (this.activeJoins.get(channelId) ?? 0) === 0 &&
+          shouldDeleteEmptyChannel(true, countHumanVoiceOccupants(guild, channelId));
+        if (!tracked || !stillEmptyAndPending()) {
+          return false;
         }
-        this.log.error('Failed to immediately delete an empty temporary channel.', {
-          channelId,
-          guildId: guild.id,
-          error
-        });
-        this.recordDeletionFailure(channelId, guild.id, error);
-        return false;
-      }
 
-      this.deletionFailures.delete(channelId);
-      this.removeActiveRecord(channelId);
-      this.forgetDeletedChannel(channelId);
-      await logGuildActivity(this.database, guild, 'channelDeletedEmpty', {
-        channelId,
-        ownerId: tracked.owner_id
-      }, this.log);
-      this.log.info('Deleted empty temporary voice channel.', { channelId, guildId: guild.id });
-      return true;
-    });
+        try {
+          await ensureBotChannelPermissions(channel);
+          if (!stillEmptyAndPending()) {
+            return false;
+          }
+          await channel.delete('Temporary voice channel is empty');
+        } catch (error) {
+          if (hasDiscordErrorCode(error, 10003)) {
+            this.removeActiveRecord(channelId);
+            this.forgetDeletedChannel(channelId);
+            return true;
+          }
+          this.log.error('Failed to immediately delete an empty temporary channel.', {
+            channelId,
+            guildId: guild.id,
+            error
+          });
+          this.recordDeletionFailure(channelId, guild.id, error);
+          return false;
+        }
+
+        this.deletionFailures.delete(channelId);
+        this.removeActiveRecord(channelId);
+        this.forgetDeletedChannel(channelId);
+        await logGuildActivity(this.database, guild, 'channelDeletedEmpty', {
+          channelId,
+          ownerId: tracked.owner_id
+        }, this.log);
+        this.log.info('Deleted empty temporary voice channel.', { channelId, guildId: guild.id });
+        return true;
+      });
+    } finally {
+      const remaining = (this.pendingDeletions.get(channelId) ?? 1) - 1;
+      if (remaining > 0) {
+        this.pendingDeletions.set(channelId, remaining);
+      } else {
+        this.pendingDeletions.delete(channelId);
+      }
+    }
   }
 
   private async createTemporaryChannel(
@@ -1626,7 +1724,20 @@ export async function transferTempChannelOwnership(
     ) {
       throw new Error('The new temporary channel owner is no longer in the channel.');
     }
-    await transferTempChannelOwnershipUnlocked(database, channel, oldOwnerId, newOwnerId);
+    await transferTempChannelOwnershipUnlocked(
+      database,
+      channel,
+      oldOwnerId,
+      newOwnerId,
+      () => {
+        const current = loadActiveTempChannel(database.raw, channel.id, channel.guild.id);
+        return (
+          current?.owner_id === oldOwnerId &&
+          (!requireTargetInChannel ||
+            isHumanVoiceOccupant(channel.guild, channel.id, newOwnerId))
+        );
+      }
+    );
   });
   await logGuildActivity(database, channel.guild, event, {
     channelId: channel.id,

@@ -24,6 +24,38 @@ afterEach(() => {
 });
 
 describe('chat control button', () => {
+  it('uses the configured guild locale in the generic interaction error handler', async () => {
+    database = new BotDatabase(':memory:');
+    database.updateGuildConfiguration('guild-1', { default_locale: 'ar' });
+    const client = new EventEmitter() as unknown as Client;
+    registerInteractionCreate(
+      client,
+      database,
+      new VoiceEngine(database, new Logger('error', () => undefined)),
+      new Logger('error', () => undefined)
+    );
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      id: 'interaction-failure',
+      guildId: 'guild-1',
+      isChatInputCommand: () => {
+        throw new Error('dispatch failure');
+      },
+      isRepliable: () => true,
+      replied: false,
+      deferred: false,
+      reply
+    } as unknown as import('discord.js').Interaction;
+
+    client.emit(Events.InteractionCreate, interaction);
+    await vi.waitFor(() =>
+      expect(reply).toHaveBeenCalledWith({
+        content: t('ar', 'errorGeneric'),
+        ephemeral: true
+      })
+    );
+  });
+
   it('normalizes Arabic-Indic digits in the user-limit modal', async () => {
     database = new BotDatabase(':memory:');
     database.updateGuildConfiguration('guild-1', { default_locale: 'ar' });
