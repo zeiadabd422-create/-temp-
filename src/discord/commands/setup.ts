@@ -3,12 +3,13 @@ import {
   PermissionFlagsBits,
   SlashCommandBuilder,
   type ChatInputCommandInteraction,
+  type GuildBasedChannel,
   type GuildChannel
 } from 'discord.js';
 import { t, type Locale } from '../../core/i18n';
 import { Logger, logger as defaultLogger } from '../../core/logger';
 import { BotDatabase } from '../../database/db';
-import { createInterfacePanel } from '../components/interfacePanel';
+import { createInterfacePanel, refreshInterfacePanel } from '../components/interfacePanel';
 
 export const setupCommand = new SlashCommandBuilder()
   .setName('setup')
@@ -63,6 +64,82 @@ export async function executeSetupCommand(
 
   await interaction.deferReply({ ephemeral: true });
   const guild = interaction.guild;
+
+  const existingSetup = database.raw
+    .prepare(
+      `SELECT channel_id, category_id, interface_channel_id
+       FROM creator_channels
+       WHERE guild_id = ? AND interface_channel_id IS NOT NULL
+       ORDER BY created_at_utc DESC
+       LIMIT 1`
+    )
+    .get(guild.id) as {
+    channel_id: string;
+    category_id: string | null;
+    interface_channel_id: string;
+  } | undefined;
+
+  if (existingSetup?.category_id) {
+    try {
+      const getChannel = async (id: string): Promise<GuildBasedChannel | null> =>
+        guild.channels.cache.get(id) ?? (await guild.channels.fetch(id));
+      const [category, creatorChannel, interfaceChannel] = await Promise.all([
+        getChannel(existingSetup.category_id),
+        getChannel(existingSetup.channel_id),
+        getChannel(existingSetup.interface_channel_id)
+      ]);
+      if (
+        category?.type === ChannelType.GuildCategory &&
+        creatorChannel?.type === ChannelType.GuildVoice &&
+        interfaceChannel?.type === ChannelType.GuildText
+      ) {
+        database.raw
+          .prepare(
+            `INSERT INTO guild_settings (guild_id, default_locale, panel_color, updated_at_utc)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (guild_id) DO UPDATE SET
+               default_locale = excluded.default_locale,
+               panel_color = COALESCE(excluded.panel_color, guild_settings.panel_color),
+               updated_at_utc = excluded.updated_at_utc`
+          )
+          .run(guild.id, locale, color, new Date().toISOString());
+
+        const refreshed = await refreshInterfacePanel(guild, database);
+        if (!refreshed) {
+          const appearance = database.readPanelAppearance(guild.id);
+          const message = await interfaceChannel.send(
+            createInterfacePanel(
+              locale,
+              appearance?.panel_color,
+              appearance?.panel_title,
+              appearance?.panel_description,
+              appearance?.panel_image_url,
+              appearance?.panel_thumbnail_url
+            )
+          );
+          database.raw
+            .prepare('UPDATE creator_channels SET interface_message_id = ? WHERE channel_id = ?')
+            .run(message.id, existingSetup.channel_id);
+        }
+        await interaction.editReply({
+          content: t(locale, 'setupSuccess', {
+            category: category.name,
+            creator: creatorChannel.name,
+            interface: interfaceChannel.name
+          })
+        });
+        return;
+      }
+    } catch (error) {
+      log.error('Could not reuse the existing temporary voice setup.', {
+        guildId: guild.id,
+        error
+      });
+      await interaction.editReply({ content: t(locale, 'setupFailed') });
+      return;
+    }
+  }
+
   const createdChannels: GuildChannel[] = [];
   let creatorChannelId: string | undefined;
 
@@ -123,7 +200,7 @@ export async function executeSetupCommand(
            VALUES (?, ?, ?, ?)
            ON CONFLICT (guild_id) DO UPDATE SET
              default_locale = excluded.default_locale,
-             panel_color = excluded.panel_color,
+             panel_color = COALESCE(excluded.panel_color, guild_settings.panel_color),
              updated_at_utc = excluded.updated_at_utc`
         )
         .run(guild.id, locale, color, new Date().toISOString());

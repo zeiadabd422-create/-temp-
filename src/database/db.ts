@@ -242,27 +242,39 @@ export class BotDatabase {
   }
 
   createCreatorChannel(creator: NewCreatorChannel): void {
+    const defaultName = normalizeVoiceName(creator.default_name);
     if (!isValidVoiceLimit(creator.default_limit)) {
       throw new Error('Default voice channel limit must be an integer from 0 to 99.');
     }
-    if (normalizeVoiceName(creator.default_name) === undefined) {
+    if (defaultName === undefined) {
       throw new Error('Default channel name must contain 1 to 100 characters.');
     }
-    this.connection
-      .prepare(
-        `INSERT INTO creator_channels
-          (channel_id, guild_id, category_id, default_name, default_limit,
-           default_bitrate, created_at_utc)
-         VALUES (?, ?, ?, ?, ?, NULL, ?)`
-      )
-      .run(
-        creator.channel_id,
-        creator.guild_id,
-        creator.category_id,
-        creator.default_name,
-        creator.default_limit,
-        new Date().toISOString()
-      );
+    const create = this.connection.transaction(() => {
+      const now = new Date().toISOString();
+      this.connection
+        .prepare(
+          `INSERT INTO guild_settings (guild_id, updated_at_utc)
+           VALUES (?, ?)
+           ON CONFLICT (guild_id) DO NOTHING`
+        )
+        .run(creator.guild_id, now);
+      this.connection
+        .prepare(
+          `INSERT INTO creator_channels
+            (channel_id, guild_id, category_id, default_name, default_limit,
+             default_bitrate, created_at_utc)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)`
+        )
+        .run(
+          creator.channel_id,
+          creator.guild_id,
+          creator.category_id,
+          defaultName,
+          creator.default_limit,
+          now
+        );
+    });
+    create();
   }
 
   updateCreatorDefaults(guildId: string, changes: CreatorDefaultsChanges): number {
@@ -272,14 +284,16 @@ export class BotDatabase {
     ) {
       throw new Error('Default voice channel limit must be an integer from 0 to 99.');
     }
-    if (
-      changes.default_name !== undefined &&
-      normalizeVoiceName(changes.default_name) === undefined
-    ) {
-      throw new Error('Default voice channel name must contain 1 to 100 characters.');
+    const normalizedChanges = { ...changes };
+    if (normalizedChanges.default_name !== undefined) {
+      const defaultName = normalizeVoiceName(normalizedChanges.default_name);
+      if (defaultName === undefined) {
+        throw new Error('Default voice channel name must contain 1 to 100 characters.');
+      }
+      normalizedChanges.default_name = defaultName;
     }
 
-    const updates = Object.entries(changes).filter(([, value]) => value !== undefined);
+    const updates = Object.entries(normalizedChanges).filter(([, value]) => value !== undefined);
     if (updates.length === 0) {
       return 0;
     }

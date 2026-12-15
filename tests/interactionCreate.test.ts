@@ -11,6 +11,7 @@ import {
 } from 'discord.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '../src/core/logger';
+import { t } from '../src/core/i18n';
 import { BotDatabase } from '../src/database/db';
 import { registerInteractionCreate } from '../src/discord/events/interactionCreate';
 import { VoiceEngine } from '../src/services/voiceEngine';
@@ -23,6 +24,84 @@ afterEach(() => {
 });
 
 describe('chat control button', () => {
+  it('normalizes Arabic-Indic digits in the user-limit modal', async () => {
+    database = new BotDatabase(':memory:');
+    database.updateGuildConfiguration('guild-1', { default_locale: 'ar' });
+    database.createCreatorChannel({
+      channel_id: 'creator-1',
+      guild_id: 'guild-1',
+      category_id: null,
+      default_name: 'Room',
+      default_limit: 0
+    });
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+
+    const member = {
+      id: 'owner-1',
+      user: { bot: false },
+      voice: { channelId: 'temp-1' }
+    } as unknown as GuildMember;
+    const setUserLimit = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      id: 'temp-1',
+      type: ChannelType.GuildVoice,
+      setUserLimit
+    } as unknown as VoiceChannel;
+    const guild = {
+      id: 'guild-1',
+      voiceStates: {
+        cache: new Map([['owner-1', {
+          id: 'owner-1',
+          channelId: 'temp-1',
+          member
+        }]])
+      },
+      members: { cache: new Map([['owner-1', member]]) },
+      channels: { cache: new Map([['temp-1', channel]]) }
+    } as unknown as Guild;
+    Object.assign(channel, { guild });
+
+    const client = new EventEmitter() as unknown as Client;
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+    registerInteractionCreate(client, database, engine, new Logger('error', () => undefined));
+    let deferred = false;
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      id: 'interaction-limit',
+      guildId: 'guild-1',
+      guild,
+      user: { id: 'owner-1' },
+      customId: 'tv:limit:temp-1',
+      fields: { getTextInputValue: () => '٠٧' },
+      get deferred() {
+        return deferred;
+      },
+      replied: false,
+      isChatInputCommand: () => false,
+      isButton: () => false,
+      isModalSubmit: () => true,
+      isStringSelectMenu: () => false,
+      isUserSelectMenu: () => false,
+      isRepliable: () => true,
+      deferReply: vi.fn(async () => {
+        deferred = true;
+      }),
+      editReply
+    };
+
+    client.emit(Events.InteractionCreate, interaction);
+    await vi.waitFor(() =>
+      expect(editReply).toHaveBeenCalledWith({ content: t('ar', 'limitSaved') })
+    );
+    expect(setUserLimit).toHaveBeenCalledWith(7);
+  });
+
   it('toggles only the current temporary channel panel', async () => {
     database = new BotDatabase(':memory:');
     database.raw

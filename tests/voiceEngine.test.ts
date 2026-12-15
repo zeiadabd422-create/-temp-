@@ -13,9 +13,11 @@ import {
   applyChannelPrivacy,
   ChannelDeletionLocks,
   countHumanVoiceOccupants,
+  ensureBotChannelPermissions,
   formatChannelName,
   isWithinCreationGraceWindow,
   loadUserCreatorPreset,
+  OWNER_CLAIM_GRACE_MS,
   removeMemberBlock,
   removeMemberTrust,
   shouldDeleteEmptyChannel,
@@ -726,7 +728,7 @@ describe('voice engine helpers', () => {
         database?.raw
           .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
           .get('temp-1')
-      ).toEqual({ owner_id: 'owner-2' });
+      ).toEqual({ owner_id: 'owner-1' });
     });
     const channel = {
       id: 'temp-1',
@@ -734,17 +736,29 @@ describe('voice engine helpers', () => {
       client: { user: { id: 'bot-1' } },
       permissionOverwrites: {
         cache: new Map([
-          ['owner-1', { delete: deleteOldOwner }],
+          ['owner-1', {
+            id: 'owner-1',
+            type: 1,
+            allow: { bitfield: PermissionFlagsBits.ViewChannel },
+            deny: { bitfield: 0n },
+            delete: deleteOldOwner
+          }],
           ['bot-1', {
+            id: 'bot-1',
+            type: 1,
             allow: {
+              bitfield: PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+                PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers,
               has: (permission: bigint) =>
                 [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect,
                   PermissionFlagsBits.ManageChannels, PermissionFlagsBits.MoveMembers]
                   .includes(permission)
-            }
+            },
+            deny: { bitfield: 0n }
           }]
         ]),
-        edit
+        edit,
+        set: vi.fn().mockResolvedValue(undefined)
       }
     } as unknown as VoiceChannel;
 
@@ -763,5 +777,187 @@ describe('voice engine helpers', () => {
     expect(deleteOldOwner).toHaveBeenCalledOnce();
     expect(edit).toHaveBeenCalledOnce();
     expect(edit.mock.calls[0]?.[1]).not.toHaveProperty('ManageChannels');
+  });
+
+  it('restores the previous owner and overwrite snapshot when transfer cleanup fails', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-transfer-rollback', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const required = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+      PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+    const ownerOverwrite = {
+      id: 'owner-1',
+      type: 1,
+      allow: { bitfield: PermissionFlagsBits.ViewChannel },
+      deny: { bitfield: 0n },
+      delete: vi.fn().mockRejectedValue(
+        Object.assign(new Error('Missing Permissions'), { code: 50013 })
+      )
+    };
+    const set = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      id: 'temp-transfer-rollback',
+      guild: { id: 'guild-1' },
+      client: { user: { id: 'bot-1' } },
+      permissionOverwrites: {
+        cache: new Map([
+          ['owner-1', ownerOverwrite],
+          ['bot-1', {
+            id: 'bot-1',
+            type: 1,
+            allow: {
+              bitfield: required,
+              has: (permission: bigint) => (required & permission) !== 0n
+            },
+            deny: { bitfield: 0n }
+          }]
+        ]),
+        edit: vi.fn().mockResolvedValue(undefined),
+        set
+      }
+    } as unknown as VoiceChannel;
+
+    await expect(
+      transferTempChannelOwnership(database, channel, 'owner-1', 'owner-2')
+    ).rejects.toThrow('Missing Permissions');
+    expect(
+      database.raw
+        .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
+        .get(channel.id)
+    ).toEqual({ owner_id: 'owner-1' });
+    expect(set).toHaveBeenCalledOnce();
+    expect(set.mock.calls[0]?.[0]).toMatchObject([
+      { id: 'owner-1', allow: PermissionFlagsBits.ViewChannel, deny: 0n },
+      { id: 'bot-1', allow: required, deny: 0n }
+    ]);
+  });
+
+  it('revalidates channel ownership after waiting for the per-channel queue', async () => {
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-guard', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+    const channel = {
+      id: 'temp-guard',
+      guild: { id: 'guild-1' }
+    } as VoiceChannel;
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const blocker = engine.withChannelMutation(channel.id, async () => {
+      started();
+      await gate;
+    });
+    await entered;
+
+    const action = vi.fn().mockResolvedValue(undefined);
+    const mutation = engine.withOwnedChannelMutation(channel, 'owner-1', action);
+    database.raw
+      .prepare('UPDATE active_temp_channels SET owner_id = ? WHERE channel_id = ?')
+      .run('owner-2', channel.id);
+    release();
+    await blocker;
+
+    await expect(mutation).rejects.toThrow('ownership changed concurrently');
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('requires an owner-absence grace period before a claim can transfer ownership', async () => {
+    vi.useFakeTimers();
+    database = new BotDatabase(':memory:');
+    database.raw
+      .prepare(
+        `INSERT INTO active_temp_channels
+          (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+         VALUES ('temp-claim', 'guild-1', 'creator-1', 'owner-1', ?)`
+      )
+      .run(new Date().toISOString());
+    const required = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.Connect |
+      PermissionFlagsBits.ManageChannels | PermissionFlagsBits.MoveMembers;
+    const ownerOverwrite = {
+      id: 'owner-1',
+      type: 1,
+      allow: { bitfield: PermissionFlagsBits.ViewChannel },
+      deny: { bitfield: 0n },
+      delete: vi.fn().mockResolvedValue(undefined)
+    };
+    const botOverwrite = {
+      id: 'bot-1',
+      type: 1,
+      allow: {
+        bitfield: required,
+        has: (permission: bigint) => (required & permission) !== 0n
+      },
+      deny: { bitfield: 0n }
+    };
+    const edit = vi.fn().mockResolvedValue(undefined);
+    const claimant = { user: { bot: false } };
+    const guild = {
+      id: 'guild-1',
+      voiceStates: {
+        cache: new Map([['claimant', {
+          id: 'claimant',
+          channelId: 'temp-claim',
+          member: claimant
+        }]])
+      },
+      members: { cache: new Map([['claimant', claimant]]) }
+    } as unknown as Guild;
+    const channel = {
+      id: 'temp-claim',
+      guild,
+      client: { user: { id: 'bot-1' } },
+      permissionOverwrites: {
+        cache: new Map([
+          ['owner-1', ownerOverwrite],
+          ['bot-1', botOverwrite]
+        ]),
+        edit,
+        set: vi.fn().mockResolvedValue(undefined)
+      }
+    } as unknown as VoiceChannel;
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+    expect(await engine.claimTempChannelOwnership(channel, 'claimant')).toBe(false);
+    vi.advanceTimersByTime(OWNER_CLAIM_GRACE_MS);
+    expect(await engine.claimTempChannelOwnership(channel, 'claimant')).toBe(true);
+    expect(
+      database.raw
+        .prepare('SELECT owner_id FROM active_temp_channels WHERE channel_id = ?')
+        .get(channel.id)
+    ).toEqual({ owner_id: 'claimant' });
+  });
+
+  it('backs off bot overwrite repair when channel permissions preflight fails', async () => {
+    const edit = vi.fn().mockResolvedValue(undefined);
+    const channel = {
+      id: 'permission-backoff-test',
+      guild: {
+        id: 'guild-1',
+        members: { me: { id: 'bot-1' } }
+      },
+      client: { user: { id: 'bot-1' } },
+      permissionsFor: () => ({ has: () => false }),
+      permissionOverwrites: { cache: new Map(), edit }
+    } as unknown as VoiceChannel;
+
+    await expect(ensureBotChannelPermissions(channel)).rejects.toThrow('ManageChannels');
+    await expect(ensureBotChannelPermissions(channel)).rejects.toThrow('backed off');
+    expect(edit).not.toHaveBeenCalled();
   });
 });

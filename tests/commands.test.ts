@@ -1,15 +1,22 @@
-import { PermissionFlagsBits, type ChatInputCommandInteraction } from 'discord.js';
+import {
+  ChannelType,
+  PermissionFlagsBits,
+  type ChatInputCommandInteraction,
+  type GuildChannel
+} from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Logger } from '../src/core/logger';
 import {
   getVoicePresetLimit,
   isValidVoiceLimit,
+  normalizeArabicIndicDigits,
   normalizeVoiceName
 } from '../src/core/voice';
 import { isVoiceRegion } from '../src/core/voiceRegions';
 import { BotDatabase } from '../src/database/db';
-import { panelCommand } from '../src/discord/commands/panel';
-import { creatorCommand } from '../src/discord/commands/creator';
+import { creatorCommand, executeCreatorCommand } from '../src/discord/commands/creator';
+import { executePanelCommand, panelCommand } from '../src/discord/commands/panel';
+import { executeSetupCommand } from '../src/discord/commands/setup';
 import {
   settingsCommand,
   executeSettingsCommand,
@@ -75,10 +82,284 @@ describe('voice command validation', () => {
     expect(normalizeVoiceName('  Game room  ')).toBe('Game room');
     expect(normalizeVoiceName('   ')).toBeUndefined();
     expect(normalizeVoiceName('x'.repeat(101))).toBeUndefined();
+    expect(normalizeVoiceName('  room\u202e\u3164\u2800 name  ')).toBe('room name');
+    expect(normalizeArabicIndicDigits('١٢٣ ۴۵')).toBe('123 45');
     expect(isValidVoiceLimit(0)).toBe(true);
     expect(isValidVoiceLimit(99)).toBe(true);
     expect(isValidVoiceLimit(100)).toBe(false);
     expect(isValidVoiceLimit(1.5)).toBe(false);
+  });
+
+  describe('setup and creator persistence', () => {
+    it('stores sanitized creator default names at the database boundary', () => {
+      const database = new BotDatabase(':memory:');
+      try {
+        database.createCreatorChannel({
+          channel_id: 'creator-sanitized',
+          guild_id: 'guild-sanitized',
+          category_id: null,
+          default_name: '  Room\u202e\u3164\u2800 name  ',
+          default_limit: 0
+        });
+        expect(
+          database.raw
+            .prepare('SELECT default_name FROM creator_channels WHERE channel_id = ?')
+            .get('creator-sanitized')
+        ).toEqual({ default_name: 'Room name' });
+
+        database.updateCreatorDefaults('guild-sanitized', {
+          default_name: '  Safe\u202e name  '
+        });
+        expect(
+          database.raw
+            .prepare('SELECT default_name FROM creator_channels WHERE channel_id = ?')
+            .get('creator-sanitized')
+        ).toEqual({ default_name: 'Safe name' });
+      } finally {
+        database.close();
+      }
+    });
+
+    it('defers panel changes before refreshing the Discord panel', async () => {
+      const database = new BotDatabase(':memory:');
+      database.createCreatorChannel({
+        channel_id: 'creator-1',
+        guild_id: 'guild-1',
+        category_id: null,
+        default_name: 'Room',
+        default_limit: 0
+      });
+      database.raw
+        .prepare(
+          `UPDATE creator_channels
+           SET interface_channel_id = 'interface-1', interface_message_id = 'message-1'
+           WHERE channel_id = 'creator-1'`
+        )
+        .run();
+
+      const order: string[] = [];
+      const interfaceChannel = {
+        id: 'interface-1',
+        type: ChannelType.GuildText,
+        messages: {
+          fetch: vi.fn(async () => {
+            order.push('fetch-message');
+            return { edit: vi.fn().mockResolvedValue(undefined) };
+          })
+        }
+      };
+      const interaction = {
+        guild: {
+          id: 'guild-1',
+          channels: {
+            fetch: vi.fn(async () => {
+              order.push('fetch-channel');
+              return interfaceChannel;
+            })
+          }
+        },
+        memberPermissions: { has: () => true },
+        options: {
+          getSubcommand: () => 'color',
+          getString: () => '#abcdef'
+        },
+        deferReply: vi.fn(async () => {
+          order.push('defer');
+        }),
+        editReply: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ChatInputCommandInteraction;
+
+      try {
+        await executePanelCommand(interaction, database);
+        expect(order[0]).toBe('defer');
+        expect(order.indexOf('defer')).toBeLessThan(order.indexOf('fetch-channel'));
+        expect(order.indexOf('defer')).toBeLessThan(order.indexOf('fetch-message'));
+      } finally {
+        database.close();
+      }
+    });
+
+    it('defers locale settings before refreshing the interface panel', async () => {
+      const database = new BotDatabase(':memory:');
+      database.createCreatorChannel({
+        channel_id: 'creator-settings',
+        guild_id: 'guild-settings',
+        category_id: null,
+        default_name: 'Room',
+        default_limit: 0
+      });
+      database.raw
+        .prepare(
+          `UPDATE creator_channels
+           SET interface_channel_id = 'interface-settings',
+               interface_message_id = 'message-settings'
+           WHERE channel_id = 'creator-settings'`
+        )
+        .run();
+
+      const order: string[] = [];
+      const interfaceChannel = {
+        id: 'interface-settings',
+        type: ChannelType.GuildText,
+        messages: {
+          fetch: vi.fn(async () => {
+            order.push('fetch-message');
+            return { edit: vi.fn().mockResolvedValue(undefined) };
+          })
+        }
+      };
+      const interaction = {
+        guild: {
+          id: 'guild-settings',
+          channels: {
+            fetch: vi.fn(async () => {
+              order.push('fetch-channel');
+              return interfaceChannel;
+            })
+          }
+        },
+        memberPermissions: { has: () => true },
+        options: {
+          getSubcommand: () => 'guild',
+          getRole: () => null,
+          getChannel: () => null,
+          getBoolean: () => false,
+          getString: () => 'ar'
+        },
+        deferReply: vi.fn(async () => {
+          order.push('defer');
+        }),
+        editReply: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ChatInputCommandInteraction;
+
+      try {
+        await executeSettingsCommand(interaction, database);
+        expect(order[0]).toBe('defer');
+        expect(order.indexOf('defer')).toBeLessThan(order.indexOf('fetch-channel'));
+        expect(order.indexOf('defer')).toBeLessThan(order.indexOf('fetch-message'));
+      } finally {
+        database.close();
+      }
+    });
+
+    it('reuses an existing setup and preserves panel color when setup is repeated', async () => {
+      const database = new BotDatabase(':memory:');
+      database.createCreatorChannel({
+        channel_id: 'creator-1',
+        guild_id: 'guild-1',
+        category_id: 'category-1',
+        default_name: 'Room',
+        default_limit: 0
+      });
+      database.updatePanelAppearance('guild-1', { panel_color: '#123456' });
+      database.raw
+        .prepare(
+          `UPDATE creator_channels
+           SET interface_channel_id = 'interface-1', interface_message_id = 'message-1'
+           WHERE channel_id = 'creator-1'`
+        )
+        .run();
+
+      const messageEdit = vi.fn().mockResolvedValue(undefined);
+      const interfaceChannel = {
+        id: 'interface-1',
+        type: ChannelType.GuildText,
+        name: 'voice-interface',
+        messages: { fetch: vi.fn().mockResolvedValue({ edit: messageEdit }) }
+      } as unknown as GuildChannel;
+      const category = {
+        id: 'category-1',
+        type: ChannelType.GuildCategory,
+        name: 'voice-category'
+      } as GuildChannel;
+      const creator = {
+        id: 'creator-1',
+        type: ChannelType.GuildVoice,
+        name: 'voice-creator'
+      } as GuildChannel;
+      const createChannel = vi.fn();
+      const guild = {
+        id: 'guild-1',
+        channels: {
+          cache: new Map([
+            [category.id, category],
+            [creator.id, creator],
+            [interfaceChannel.id, interfaceChannel]
+          ]),
+          fetch: vi.fn().mockResolvedValue(interfaceChannel),
+          create: createChannel
+        }
+      };
+      const interaction = {
+        guild,
+        memberPermissions: { has: () => true },
+        options: { getString: () => null },
+        deferReply: vi.fn().mockResolvedValue(undefined),
+        editReply: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ChatInputCommandInteraction;
+
+      try {
+        await executeSetupCommand(interaction, database, new Logger('error', () => undefined));
+        expect(createChannel).not.toHaveBeenCalled();
+        expect(messageEdit).toHaveBeenCalledOnce();
+        expect(database.readPanelAppearance('guild-1')?.panel_color).toBe('#123456');
+        expect(interaction.deferReply).toHaveBeenCalledOnce();
+      } finally {
+        database.close();
+      }
+    });
+
+    it('creates default guild settings when /creator add runs before /setup', async () => {
+      const database = new BotDatabase(':memory:');
+      const category = {
+        id: 'category-1',
+        type: ChannelType.GuildCategory,
+        name: 'category'
+      };
+      const creator = {
+        id: 'creator-1',
+        type: ChannelType.GuildVoice,
+        name: 'creator',
+        lockPermissions: vi.fn().mockResolvedValue(undefined),
+        permissionOverwrites: { edit: vi.fn().mockResolvedValue(undefined) },
+        parent: category
+      };
+      const create = vi.fn(async (options: { type: ChannelType }) =>
+        options.type === ChannelType.GuildCategory ? category : creator
+      );
+      const interaction = {
+        guild: {
+          id: 'guild-1',
+          channels: { cache: new Map(), create }
+        },
+        client: { user: { id: 'bot-1' } },
+        memberPermissions: { has: () => true },
+        options: {
+          getSubcommand: () => 'add',
+          getString: () => null,
+          getInteger: () => null,
+          getChannel: () => null
+        },
+        deferReply: vi.fn().mockResolvedValue(undefined),
+        editReply: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ChatInputCommandInteraction;
+
+      try {
+        await executeCreatorCommand(interaction, database, new Logger('error', () => undefined));
+        expect(
+          database.raw
+            .prepare('SELECT default_locale FROM guild_settings WHERE guild_id = ?')
+            .get('guild-1')
+        ).toEqual({ default_locale: 'en' });
+        expect(
+          database.raw
+            .prepare('SELECT channel_id FROM creator_channels WHERE guild_id = ?')
+            .get('guild-1')
+        ).toEqual({ channel_id: 'creator-1' });
+      } finally {
+        database.close();
+      }
+    });
   });
 
   it('maps quick presets to their exact channel limits', () => {

@@ -142,7 +142,11 @@ async function reply(
   locale: Locale,
   key: TranslationKey
 ): Promise<void> {
-  await interaction.reply({ content: t(locale, key), ephemeral: true });
+  if (interaction.deferred) {
+    await interaction.editReply({ content: t(locale, key) });
+  } else {
+    await interaction.reply({ content: t(locale, key), ephemeral: true });
+  }
 }
 
 export async function executeSettingsCommand(
@@ -224,9 +228,11 @@ export async function executeSettingsCommand(
       await reply(interaction, locale, 'settingsGuildRequired');
       return;
     }
-    database.updateGuildConfiguration(guild.id, changes);
     if (changes.default_locale !== undefined) {
       await interaction.deferReply({ ephemeral: true });
+    }
+    database.updateGuildConfiguration(guild.id, changes);
+    if (changes.default_locale !== undefined) {
       await refreshInterfacePanel(guild, database);
       await interaction.editReply({
         content: t(changes.default_locale ?? locale, 'settingsUpdated')

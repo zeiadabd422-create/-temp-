@@ -95,11 +95,12 @@ export async function executePanelCommand(
     return;
   }
 
+  await interaction.deferReply({ ephemeral: true });
   const subcommand = interaction.options.getSubcommand();
   if (subcommand === 'color') {
     const color = interaction.options.getString('value', true);
     if (color.toLowerCase() !== 'reset' && !isValidPanelColor(color)) {
-      await interaction.reply({ content: t(locale, 'panelInvalidColor'), ephemeral: true });
+      await interaction.editReply({ content: t(locale, 'panelInvalidColor') });
       return;
     }
     database.updatePanelAppearance(guild.id, {
@@ -109,7 +110,7 @@ export async function executePanelCommand(
     const title = interaction.options.getString('title');
     const description = interaction.options.getString('description');
     if (title === null && description === null) {
-      await interaction.reply({ content: t(locale, 'panelTextRequired'), ephemeral: true });
+      await interaction.editReply({ content: t(locale, 'panelTextRequired') });
       return;
     }
 
@@ -119,7 +120,7 @@ export async function executePanelCommand(
       (normalizedTitle !== undefined && normalizedTitle.length === 0) ||
       (normalizedDescription !== undefined && normalizedDescription.length === 0)
     ) {
-      await interaction.reply({ content: t(locale, 'panelInvalidText'), ephemeral: true });
+      await interaction.editReply({ content: t(locale, 'panelInvalidText') });
       return;
     }
 
@@ -137,7 +138,7 @@ export async function executePanelCommand(
     const url = interaction.options.getString('url', true).trim();
     const field = subcommand === 'image' ? 'panel_image_url' : 'panel_thumbnail_url';
     if (url.toLowerCase() !== 'clear' && !isValidPanelMediaUrl(url)) {
-      await interaction.reply({ content: t(locale, 'panelInvalidMediaUrl'), ephemeral: true });
+      await interaction.editReply({ content: t(locale, 'panelInvalidMediaUrl') });
       return;
     }
     database.updatePanelAppearance(guild.id, {
@@ -147,7 +148,6 @@ export async function executePanelCommand(
     database.resetPanelAppearance(guild.id);
   }
 
-  await interaction.deferReply({ ephemeral: true });
   const refreshed = await refreshInterfacePanel(guild, database);
   await interaction.editReply({
     content: t(locale, refreshed ? 'panelUpdated' : 'panelSavedNoMessage')

@@ -184,13 +184,16 @@ async function resolveVoiceContext(
     return { error: 'noVoiceChannel' };
   }
 
-  const member =
-    guild.members.cache.get(interaction.user.id) ??
-    (await guild.members.fetch(interaction.user.id));
-  const channelId = member.voice.channelId;
+  const voiceState = guild.voiceStates?.cache.get(interaction.user.id);
+  const cachedMember =
+    voiceState?.member ?? guild.members.cache.get(interaction.user.id);
+  const channelId = voiceState
+    ? voiceState.channelId
+    : cachedMember?.voice.channelId;
   if (!channelId) {
     return { error: 'noVoiceChannel' };
   }
+  const member = cachedMember ?? (await guild.members.fetch(interaction.user.id));
   const channel = guild.channels.cache.get(channelId);
   if (!channel || channel.type !== ChannelType.GuildVoice) {
     return { error: 'noVoiceChannel' };
@@ -330,14 +333,14 @@ export async function executeVoiceCommand(
       saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
         channel_name: name
       });
-    });
+    }, active.owner_id);
     await interaction.editReply({
       content: t(locale, renamed ? 'nameSaved' : 'renameCooldown')
     });
     return;
   }
   if ((action === 'limit' || action === 'preset') && limit !== undefined) {
-    await engine.withChannelMutation(channel.id, async () => {
+    await engine.withOwnedChannelMutation(channel, active.owner_id, async () => {
       await channel.setUserLimit(limit);
       saveUserCreatorPreset(database.raw, member.id, guild.id, active.creator_channel_id, {
         user_limit: limit
@@ -354,35 +357,40 @@ export async function executeVoiceCommand(
         is_locked: Number(privacy === 'locked'),
         is_hidden: Number(privacy === 'hidden')
       });
-    }, active.owner_id);
+    }, active.owner_id, { database, expectedOwnerId: active.owner_id });
     await interaction.editReply({ content: t(locale, 'privacySaved') });
     return;
   }
   if (action === 'region' && region) {
-    await engine.withChannelMutation(channel.id, () =>
+    await engine.withOwnedChannelMutation(channel, active.owner_id, () =>
       channel.edit({ rtcRegion: region === 'automatic' ? null : region })
     );
     await interaction.editReply({ content: t(locale, 'regionSaved') });
     return;
   }
   if (action === 'claim') {
-    await transferTempChannelOwnership(
-      database,
-      channel,
-      active.owner_id,
-      member.id,
-      'ownershipClaimed'
-    );
+    const claimed = await engine.claimTempChannelOwnership(channel, member.id);
+    if (!claimed) {
+      await replyError(interaction, locale, 'claimUnavailable');
+      return;
+    }
     await interaction.editReply({ content: t(locale, 'ownerClaimed') });
     return;
   }
   if (action === 'transfer' && target) {
-    await transferTempChannelOwnership(database, channel, active.owner_id, target.id);
+    await transferTempChannelOwnership(
+      database,
+      channel,
+      active.owner_id,
+      target.id,
+      'ownershipTransferred',
+      true
+    );
     await interaction.editReply({ content: t(locale, 'ownerTransferred') });
     return;
   }
   if (action === 'trust' && target) {
-    await engine.withChannelMutation(channel.id, async () => {
+    await engine.withOwnedChannelMutation(channel, active.owner_id, async () => {
       await ensureBotChannelPermissions(channel);
       await channel.permissionOverwrites.edit(target, { ViewChannel: true, Connect: true });
     });
@@ -390,12 +398,14 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'untrust' && target) {
-    await engine.withChannelMutation(channel.id, () => removeMemberTrust(channel, target));
+    await engine.withOwnedChannelMutation(channel, active.owner_id, () =>
+      removeMemberTrust(channel, target)
+    );
     await interaction.editReply({ content: t(locale, 'untrustSaved') });
     return;
   }
   if (action === 'block' && target) {
-    await engine.withChannelMutation(channel.id, async () => {
+    await engine.withOwnedChannelMutation(channel, active.owner_id, async () => {
       await ensureBotChannelPermissions(channel);
       await channel.permissionOverwrites.edit(target, { ViewChannel: false, Connect: false });
       if (target.voice.channelId === channel.id) {
@@ -411,7 +421,9 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'unblock' && target) {
-    await engine.withChannelMutation(channel.id, () => removeMemberBlock(channel, target));
+    await engine.withOwnedChannelMutation(channel, active.owner_id, () =>
+      removeMemberBlock(channel, target)
+    );
     await logGuildActivity(database, guild, 'memberUnblocked', {
       channelId: channel.id,
       actorId: member.id,
@@ -421,7 +433,7 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'kick' && target) {
-    await engine.withChannelMutation(channel.id, () =>
+    await engine.withOwnedChannelMutation(channel, active.owner_id, () =>
       target.voice.setChannel(null, 'Kicked from temporary voice channel')
     );
     await logGuildActivity(database, guild, 'memberKicked', {
@@ -433,7 +445,12 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'delete') {
-    const deleted = await engine.deleteTempChannel(channel, false, member.id);
+    const deleted = await engine.deleteTempChannel(
+      channel,
+      false,
+      member.id,
+      active.owner_id
+    );
     await interaction.editReply({
       content: t(locale, deleted ? 'deleted' : 'deleteFailed')
     });

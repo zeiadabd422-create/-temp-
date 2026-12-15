@@ -15,6 +15,7 @@ import {
 import type BetterSqlite3 from 'better-sqlite3';
 import { BotDatabase } from '../database/db';
 import { Logger, logger as defaultLogger } from '../core/logger';
+import { normalizeVoiceName, sanitizeVoiceName } from '../core/voice';
 import { createInterfacePanel } from '../discord/components/interfacePanel';
 import { logGuildActivity } from './activityLogger';
 
@@ -85,6 +86,8 @@ const maxRenamesPerWindow = 2;
 const maxChannelsPerCategory = 50;
 export const TEMP_CHANNEL_CREATION_GRACE_MS = 30_000;
 export const MAX_CONSECUTIVE_CHANNEL_DELETE_FAILURES = 3;
+export const OWNER_CLAIM_GRACE_MS = 5_000;
+export const BOT_PERMISSION_REPAIR_BACKOFF_MS = 60_000;
 
 class ChannelMutationQueue {
   private readonly tails = new Map<string, Promise<void>>();
@@ -109,6 +112,8 @@ class ChannelMutationQueue {
 
 const channelMutationQueue = new ChannelMutationQueue();
 const guildCreationQueue = new ChannelMutationQueue();
+const botPermissionRepairRetryAfter = new Map<string, number>();
+const repairedBotPermissionChannels = new WeakSet<VoiceChannel>();
 
 export function withChannelMutation<T>(
   channelId: string,
@@ -263,7 +268,7 @@ export function isHumanVoiceOccupant(
   channelId: string,
   userId: string
 ): boolean {
-  const state = guild.voiceStates.cache.get(userId);
+  const state = guild.voiceStates?.cache.get(userId);
   const member = state?.member ?? guild.members.cache.get(userId);
   return state?.channelId === channelId && member?.user.bot !== true;
 }
@@ -290,15 +295,57 @@ export async function ensureBotChannelPermissions(channel: VoiceChannel): Promis
   ];
   const current = channel.permissionOverwrites.cache.get(botId);
   if (current && required.every((permission) => current.allow.has(permission))) {
+    botPermissionRepairRetryAfter.delete(channel.id);
     return;
   }
 
-  await channel.permissionOverwrites.edit(botId, {
-    ViewChannel: true,
-    Connect: true,
-    ManageChannels: true,
-    MoveMembers: true
-  });
+  if (!current && repairedBotPermissionChannels.has(channel)) {
+    return;
+  }
+
+  const retryAfter = botPermissionRepairRetryAfter.get(channel.id) ?? 0;
+  if (retryAfter > Date.now()) {
+    throw new Error('Bot channel permission repair is temporarily backed off.');
+  }
+
+  const botMember = channel.guild?.members?.me;
+  if (
+    botMember &&
+    typeof channel.permissionsFor === 'function' &&
+    !channel.permissionsFor(botMember)?.has(PermissionFlagsBits.ManageChannels)
+  ) {
+    botPermissionRepairRetryAfter.set(
+      channel.id,
+      Date.now() + BOT_PERMISSION_REPAIR_BACKOFF_MS
+    );
+    defaultLogger.warn('Skipped bot permission repair because ManageChannels is unavailable.', {
+      channelId: channel.id,
+      guildId: channel.guild?.id
+    });
+    throw new Error('The bot cannot repair this channel without ManageChannels permission.');
+  }
+
+  try {
+    await channel.permissionOverwrites.edit(botId, {
+      ViewChannel: true,
+      Connect: true,
+      ManageChannels: true,
+      MoveMembers: true
+    });
+    repairedBotPermissionChannels.add(channel);
+    botPermissionRepairRetryAfter.delete(channel.id);
+  } catch (error) {
+    botPermissionRepairRetryAfter.set(
+      channel.id,
+      Date.now() + BOT_PERMISSION_REPAIR_BACKOFF_MS
+    );
+    defaultLogger.warn('Bot channel permission repair failed; retrying after backoff.', {
+      channelId: channel.id,
+      guildId: channel.guild?.id,
+      error
+    });
+    throw error;
+  }
 }
 
 export class ChannelDeletionLocks {
@@ -398,13 +445,21 @@ export function saveUserCreatorPreset(
     Pick<UserCreatorPresetRecord, 'channel_name' | 'user_limit' | 'is_locked' | 'is_hidden'>
   >
 ): void {
+  const normalizedChanges = { ...changes };
+  if (normalizedChanges.channel_name !== undefined && normalizedChanges.channel_name !== null) {
+    const channelName = normalizeVoiceName(normalizedChanges.channel_name);
+    if (!channelName) {
+      throw new Error('Preset channel name must contain 1 to 100 characters.');
+    }
+    normalizedChanges.channel_name = channelName;
+  }
   const existing = loadUserCreatorPreset(database, userId, guildId, creatorChannelId);
   const updatedAt = new Date().toISOString();
   const next = {
-    channel_name: changes.channel_name ?? existing?.channel_name ?? null,
-    user_limit: changes.user_limit ?? existing?.user_limit ?? null,
-    is_locked: changes.is_locked ?? existing?.is_locked ?? 0,
-    is_hidden: changes.is_hidden ?? existing?.is_hidden ?? 0
+    channel_name: normalizedChanges.channel_name ?? existing?.channel_name ?? null,
+    user_limit: normalizedChanges.user_limit ?? existing?.user_limit ?? null,
+    is_locked: normalizedChanges.is_locked ?? existing?.is_locked ?? 0,
+    is_hidden: normalizedChanges.is_hidden ?? existing?.is_hidden ?? 0
   };
 
   database
@@ -436,9 +491,20 @@ export async function applyChannelPrivacy(
   settings: GuildSettingsRecord,
   privacy: ChannelPrivacy,
   onApplied?: () => void,
-  ownerId?: string
+  ownerId?: string,
+  mutationGuard?: { database: BotDatabase; expectedOwnerId: string }
 ): Promise<void> {
   await withChannelMutation(channel.id, async () => {
+    if (mutationGuard) {
+      const active = loadActiveTempChannel(
+        mutationGuard.database.raw,
+        channel.id,
+        channel.guild.id
+      );
+      if (!active || active.owner_id !== mutationGuard.expectedOwnerId) {
+        throw new Error('Temporary channel ownership changed concurrently.');
+      }
+    }
     const everyoneId = channel.guild.roles.everyone.id;
     const accessRoleId = settings.access_role_id;
     const botId = channel.client.user?.id;
@@ -539,6 +605,7 @@ export class VoiceEngine {
   private readonly creationCooldowns = new Map<string, number>();
   private readonly renameHistory = new Map<string, number[]>();
   private readonly deletionFailures = new Map<string, number>();
+  private readonly ownerAbsentSince = new Map<string, number>();
   private readonly backgroundTasks = new Set<Promise<void>>();
 
   constructor(
@@ -550,12 +617,41 @@ export class VoiceEngine {
     return withChannelMutation(channelId, action);
   }
 
+  withOwnedChannelMutation<T>(
+    channel: VoiceChannel,
+    expectedOwnerId: string,
+    action: () => Promise<T>
+  ): Promise<T> {
+    return this.withChannelMutation(channel.id, async () => {
+      const active = loadActiveTempChannel(
+        this.database.raw,
+        channel.id,
+        channel.guild.id
+      );
+      if (!active || active.owner_id !== expectedOwnerId) {
+        throw new Error('Temporary channel ownership changed concurrently.');
+      }
+      return action();
+    });
+  }
+
   async renameTemporaryChannel(
     channel: VoiceChannel,
     name: string,
-    onRenamed?: () => void
+    onRenamed?: () => void,
+    expectedOwnerId?: string
   ): Promise<boolean> {
     return this.withChannelMutation(channel.id, async () => {
+      if (expectedOwnerId) {
+        const active = loadActiveTempChannel(
+          this.database.raw,
+          channel.id,
+          channel.guild.id
+        );
+        if (!active || active.owner_id !== expectedOwnerId) {
+          throw new Error('Temporary channel ownership changed concurrently.');
+        }
+      }
       const now = Date.now();
       const recentRenames = (this.renameHistory.get(channel.id) ?? [])
         .filter((timestamp) => now - timestamp < renameWindowMs);
@@ -575,6 +671,8 @@ export class VoiceEngine {
   forgetDeletedChannel(channelId: string): void {
     this.renameHistory.delete(channelId);
     this.deletionFailures.delete(channelId);
+    this.ownerAbsentSince.delete(channelId);
+    botPermissionRepairRetryAfter.delete(channelId);
   }
 
   async handleVoiceStateUpdate(oldState: VoiceState, newState: VoiceState): Promise<void> {
@@ -584,17 +682,89 @@ export class VoiceEngine {
       oldState.channel?.type === ChannelType.GuildVoice
     ) {
       await this.deleteIfEmpty(oldState.channel.id, oldState.guild, oldState.channel);
+      const previousChannel = loadActiveTempChannel(
+        this.database.raw,
+        oldState.channel.id,
+        oldState.guild.id
+      );
+      if (previousChannel?.owner_id === oldState.id) {
+        this.ownerAbsentSince.set(oldState.channel.id, Date.now());
+      }
     }
 
     if (
       newState.channelId &&
-      newState.channelId !== oldState.channelId &&
       newState.channel?.type === ChannelType.GuildVoice &&
       newState.member &&
       !newState.member.user.bot
     ) {
+      const active = loadActiveTempChannel(
+        this.database.raw,
+        newState.channelId,
+        newState.guild.id
+      );
+      if (active?.owner_id === newState.id) {
+        this.ownerAbsentSince.delete(newState.channelId);
+      }
+      if (newState.channelId === oldState.channelId) {
+        return;
+      }
       await this.createTemporaryChannel(newState.member, newState.channel);
     }
+  }
+
+  async claimTempChannelOwnership(
+    channel: VoiceChannel,
+    claimantId: string
+  ): Promise<boolean> {
+    const previousOwnerId = await this.withChannelMutation(channel.id, async () => {
+      const active = loadActiveTempChannel(
+        this.database.raw,
+        channel.id,
+        channel.guild.id
+      );
+      if (!active) {
+        return null;
+      }
+      if (isHumanVoiceOccupant(channel.guild, channel.id, active.owner_id)) {
+        this.ownerAbsentSince.delete(channel.id);
+        return null;
+      }
+
+      const now = Date.now();
+      const absentSince = this.ownerAbsentSince.get(channel.id);
+      if (absentSince === undefined) {
+        this.ownerAbsentSince.set(channel.id, now);
+        return null;
+      }
+      if (now - absentSince < OWNER_CLAIM_GRACE_MS) {
+        return null;
+      }
+
+      await transferTempChannelOwnershipUnlocked(
+        this.database,
+        channel,
+        active.owner_id,
+        claimantId,
+        () =>
+          !isHumanVoiceOccupant(channel.guild, channel.id, active.owner_id) &&
+          isHumanVoiceOccupant(channel.guild, channel.id, claimantId) &&
+          Date.now() - (this.ownerAbsentSince.get(channel.id) ?? Date.now()) >=
+            OWNER_CLAIM_GRACE_MS
+      );
+      this.ownerAbsentSince.delete(channel.id);
+      return active.owner_id;
+    });
+    if (!previousOwnerId) {
+      return false;
+    }
+
+    await logGuildActivity(this.database, channel.guild, 'ownershipClaimed', {
+      channelId: channel.id,
+      actorId: claimantId,
+      ownerId: previousOwnerId
+    }, this.log);
+    return true;
   }
 
   async serveExistingCreatorOccupants(guilds: Iterable<Guild>): Promise<void> {
@@ -768,7 +938,8 @@ export class VoiceEngine {
   async deleteTempChannel(
     channel: VoiceChannel,
     requireEmpty = false,
-    actorId?: string
+    actorId?: string,
+    expectedOwnerId?: string
   ): Promise<boolean> {
     return this.withChannelMutation(channel.id, async () => {
       const activeChannel = loadActiveTempChannel(
@@ -778,6 +949,7 @@ export class VoiceEngine {
       );
       if (
         !activeChannel ||
+        (expectedOwnerId !== undefined && activeChannel.owner_id !== expectedOwnerId) ||
         (requireEmpty &&
           !shouldDeleteEmptyChannel(
             true,
@@ -831,12 +1003,13 @@ export class VoiceEngine {
 
   async toggleControlPanel(
     channel: VoiceChannel,
-    settings: GuildSettingsRecord
+    settings: GuildSettingsRecord,
+    expectedOwnerId?: string
   ): Promise<boolean> {
     return this.withChannelMutation(channel.id, async () => {
       const active = loadActiveTempChannel(this.database.raw, channel.id, channel.guild.id);
-      if (!active) {
-        throw new Error('Temporary channel is no longer tracked.');
+      if (!active || (expectedOwnerId !== undefined && active.owner_id !== expectedOwnerId)) {
+        throw new Error('Temporary channel ownership changed concurrently.');
       }
 
       if (active.control_message_id) {
@@ -1043,9 +1216,12 @@ export class VoiceEngine {
         tag: member.user.tag,
         count: nextCount.count + 1
       });
-      const channelName = Array.from(preset?.channel_name?.trim() || formattedName)
-        .slice(0, 100)
-        .join('');
+      const requestedName = sanitizeVoiceName(preset?.channel_name || formattedName);
+      const displayName = sanitizeVoiceName(member.displayName);
+      const channelName =
+        Array.from(requestedName).slice(0, 100).join('') ||
+        Array.from(displayName).slice(0, 100).join('') ||
+        `User ${member.id}`;
       const parentId = this.resolveParentCategoryId(creator, creatorChannel);
       const limit = preset?.user_limit ?? creator.default_limit;
       const bitrate =
@@ -1072,7 +1248,7 @@ export class VoiceEngine {
       );
 
       const createOptions = {
-        name: channelName || Array.from(member.displayName).slice(0, 100).join(''),
+        name: channelName,
         type: ChannelType.GuildVoice as const,
         ...(parentId ? { parent: parentId } : {}),
         userLimit: Math.min(Math.max(limit, 0), 99),
@@ -1337,6 +1513,7 @@ export async function syncOwnerOverwrites(
   previousOwnerId: string
 ): Promise<void> {
   await ensureBotChannelPermissions(channel);
+  await grantOwnerPermissions(channel, newOwnerId);
   const previousOverwrite = channel.permissionOverwrites.cache.get(previousOwnerId);
   if (previousOverwrite) {
     try {
@@ -1347,18 +1524,41 @@ export async function syncOwnerOverwrites(
       }
     }
   }
-  await grantOwnerPermissions(channel, newOwnerId);
 }
 
-export async function transferTempChannelOwnership(
+async function transferTempChannelOwnershipUnlocked(
   database: BotDatabase,
   channel: VoiceChannel,
   oldOwnerId: string,
   newOwnerId: string,
-  event: 'ownershipClaimed' | 'ownershipTransferred' = 'ownershipTransferred'
+  validateBeforeCommit?: () => boolean
 ): Promise<void> {
-  await withChannelMutation(channel.id, async () => {
-    await ensureBotChannelPermissions(channel);
+  if (oldOwnerId === newOwnerId) {
+    throw new Error('Temporary channel ownership cannot be transferred to the current owner.');
+  }
+  if (newOwnerId === channel.client.user?.id) {
+    throw new Error('The bot cannot become the owner of a temporary channel.');
+  }
+  const active = loadActiveTempChannel(database.raw, channel.id, channel.guild.id);
+  if (!active || active.owner_id !== oldOwnerId) {
+    throw new Error('Temporary channel ownership changed concurrently.');
+  }
+
+  await ensureBotChannelPermissions(channel);
+  const permissionSnapshot = [...channel.permissionOverwrites.cache.values()].map(
+    ({ id, type, allow, deny }) => ({
+      id,
+      type,
+      allow: allow.bitfield,
+      deny: deny.bitfield
+    })
+  );
+  let databaseUpdated = false;
+  try {
+    await grantOwnerPermissions(channel, newOwnerId);
+    if (validateBeforeCommit && !validateBeforeCommit()) {
+      throw new Error('Temporary channel ownership is no longer eligible for transfer.');
+    }
     const result = database.raw
       .prepare(
         'UPDATE active_temp_channels SET owner_id = ? WHERE channel_id = ? AND owner_id = ?'
@@ -1367,7 +1567,66 @@ export async function transferTempChannelOwnership(
     if (result.changes !== 1) {
       throw new Error('Temporary channel ownership changed concurrently.');
     }
-    await syncOwnerOverwrites(channel, newOwnerId, oldOwnerId);
+    databaseUpdated = true;
+    await revokeOwnerPermissions(channel, oldOwnerId).catch((error: unknown) => {
+      if (!hasDiscordErrorCode(error, 10007)) {
+        throw error;
+      }
+    });
+  } catch (error) {
+    const rollbackErrors: unknown[] = [];
+    if (databaseUpdated) {
+      try {
+        const rollback = database.raw
+          .prepare(
+            'UPDATE active_temp_channels SET owner_id = ? WHERE channel_id = ? AND owner_id = ?'
+          )
+          .run(oldOwnerId, channel.id, newOwnerId);
+        if (rollback.changes !== 1) {
+          throw new Error('Could not restore the previous temporary channel owner.');
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(rollbackError);
+      }
+    }
+
+    try {
+      await channel.permissionOverwrites.set(permissionSnapshot);
+    } catch (rollbackError) {
+      rollbackErrors.push(rollbackError);
+    }
+    if (rollbackErrors.length > 0) {
+      defaultLogger.error('Temporary channel ownership rollback was incomplete.', {
+        channelId: channel.id,
+        guildId: channel.guild.id,
+        error,
+        rollbackErrors
+      });
+      throw new AggregateError(
+        [error, ...rollbackErrors],
+        'Temporary channel ownership update failed and could not be fully rolled back.'
+      );
+    }
+    throw error;
+  }
+}
+
+export async function transferTempChannelOwnership(
+  database: BotDatabase,
+  channel: VoiceChannel,
+  oldOwnerId: string,
+  newOwnerId: string,
+  event: 'ownershipClaimed' | 'ownershipTransferred' = 'ownershipTransferred',
+  requireTargetInChannel = false
+): Promise<void> {
+  await withChannelMutation(channel.id, async () => {
+    if (
+      requireTargetInChannel &&
+      !isHumanVoiceOccupant(channel.guild, channel.id, newOwnerId)
+    ) {
+      throw new Error('The new temporary channel owner is no longer in the channel.');
+    }
+    await transferTempChannelOwnershipUnlocked(database, channel, oldOwnerId, newOwnerId);
   });
   await logGuildActivity(database, channel.guild, event, {
     channelId: channel.id,
