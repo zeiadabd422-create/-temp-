@@ -82,6 +82,7 @@ export const MAX_ACTIVE_TEMP_CHANNELS_PER_GUILD = 50;
 const userCreationCooldownMs = 4_000;
 const renameWindowMs = 10 * 60 * 1_000;
 const maxRenamesPerWindow = 2;
+const maxChannelsPerCategory = 50;
 export const TEMP_CHANNEL_CREATION_GRACE_MS = 30_000;
 export const MAX_CONSECUTIVE_CHANNEL_DELETE_FAILURES = 3;
 
@@ -538,6 +539,7 @@ export class VoiceEngine {
   private readonly creationCooldowns = new Map<string, number>();
   private readonly renameHistory = new Map<string, number[]>();
   private readonly deletionFailures = new Map<string, number>();
+  private readonly backgroundTasks = new Set<Promise<void>>();
 
   constructor(
     private readonly database: BotDatabase,
@@ -595,11 +597,76 @@ export class VoiceEngine {
     }
   }
 
+  async serveExistingCreatorOccupants(guilds: Iterable<Guild>): Promise<void> {
+    const records = this.database.raw
+      .prepare('SELECT guild_id, channel_id FROM creator_channels')
+      .all() as Array<{ guild_id: string; channel_id: string }>;
+    const creatorChannelsByGuild = new Map<string, Set<string>>();
+    for (const record of records) {
+      const channelIds = creatorChannelsByGuild.get(record.guild_id) ?? new Set<string>();
+      channelIds.add(record.channel_id);
+      creatorChannelsByGuild.set(record.guild_id, channelIds);
+    }
+
+    for (const guild of guilds) {
+      if (!guild.available) {
+        continue;
+      }
+      const creatorChannelIds = creatorChannelsByGuild.get(guild.id);
+      if (!creatorChannelIds?.size) {
+        continue;
+      }
+
+      for (const state of guild.voiceStates.cache.values()) {
+        const channelId = state.channelId;
+        if (!channelId || !creatorChannelIds.has(channelId)) {
+          continue;
+        }
+
+        let channel = guild.channels.cache.get(channelId);
+        if (!channel) {
+          try {
+            channel = await guild.channels.fetch(channelId) ?? undefined;
+          } catch (error) {
+            this.log.warn('Could not fetch a configured creator channel during reconciliation.', {
+              guildId: guild.id,
+              channelId,
+              error
+            });
+            continue;
+          }
+        }
+        if (!channel || channel.type !== ChannelType.GuildVoice) {
+          continue;
+        }
+        let member = state.member ?? guild.members.cache.get(state.id);
+        if (!member) {
+          try {
+            member = await guild.members.fetch(state.id);
+          } catch (error) {
+            this.log.warn('Could not resolve a creator-channel occupant during reconciliation.', {
+              guildId: guild.id,
+              channelId,
+              userId: state.id,
+              error
+            });
+            continue;
+          }
+        }
+        if (!member.user.bot) {
+          await this.createTemporaryChannel(member, channel);
+        }
+      }
+    }
+  }
+
   async reconcileOnReady(guilds: Iterable<Guild>): Promise<void> {
+    const guildList = [...guilds];
+    this.purgeRecordsForDepartedGuilds(new Set(guildList.map(({ id }) => id)));
     const records = this.database.raw
       .prepare('SELECT * FROM active_temp_channels')
       .all() as ActiveTempChannelRecord[];
-    const guildById = new Map([...guilds].map((guild) => [guild.id, guild]));
+    const guildById = new Map(guildList.map((guild) => [guild.id, guild]));
 
     for (const record of records) {
       try {
@@ -650,6 +717,51 @@ export class VoiceEngine {
           error
         });
       }
+    }
+  }
+
+  private purgeRecordsForDepartedGuilds(presentGuildIds: Set<string>): void {
+    const records = this.database.raw
+      .prepare(
+        `SELECT guild_id FROM active_temp_channels
+         UNION SELECT guild_id FROM creator_channels
+         UNION SELECT guild_id FROM user_creator_presets
+         UNION SELECT guild_id FROM guild_settings`
+      )
+      .all() as Array<{ guild_id: string }>;
+    const departedGuildIds = records
+      .map(({ guild_id }) => guild_id)
+      .filter((guildId) => !presentGuildIds.has(guildId));
+    if (departedGuildIds.length === 0) {
+      return;
+    }
+
+    const activeRecords = this.database.raw
+      .prepare(
+        `SELECT channel_id FROM active_temp_channels
+         WHERE guild_id IN (${departedGuildIds.map(() => '?').join(', ')})`
+      )
+      .all(...departedGuildIds) as Array<{ channel_id: string }>;
+    const purge = this.database.raw.transaction((guildIds: string[]) => {
+      for (const guildId of guildIds) {
+        this.database.raw.prepare('DELETE FROM active_temp_channels WHERE guild_id = ?').run(guildId);
+        this.database.raw.prepare('DELETE FROM user_creator_presets WHERE guild_id = ?').run(guildId);
+        this.database.raw.prepare('DELETE FROM creator_channels WHERE guild_id = ?').run(guildId);
+        this.database.raw.prepare('DELETE FROM guild_settings WHERE guild_id = ?').run(guildId);
+      }
+    });
+    purge(departedGuildIds);
+    for (const { channel_id: channelId } of activeRecords) {
+      this.forgetDeletedChannel(channelId);
+    }
+    this.log.info('Purged database records for departed guilds.', {
+      guildCount: departedGuildIds.length
+    });
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.backgroundTasks.size > 0) {
+      await Promise.all([...this.backgroundTasks]);
     }
   }
 
@@ -837,6 +949,13 @@ export class VoiceEngine {
     member: GuildMember,
     creatorChannel: VoiceChannel
   ): Promise<void> {
+    const creator = this.database.raw
+      .prepare('SELECT 1 FROM creator_channels WHERE channel_id = ? AND guild_id = ?')
+      .get(creatorChannel.id, creatorChannel.guild.id);
+    if (!creator || member.user.bot) {
+      return;
+    }
+
     const guildId = creatorChannel.guild.id;
     const creationKey = `${guildId}:${member.id}`;
     const now = Date.now();
@@ -879,22 +998,11 @@ export class VoiceEngine {
         return;
       }
 
-      const activeCount = this.database.raw
-        .prepare('SELECT COUNT(*) AS count FROM active_temp_channels WHERE guild_id = ?')
-        .get(guild.id) as { count: number };
-      if (activeCount.count >= MAX_ACTIVE_TEMP_CHANNELS_PER_GUILD) {
-        this.log.warn('Temporary voice channel creation skipped because the guild cap was reached.', {
-          guildId: guild.id,
-          activeChannelCount: activeCount.count
-        });
-        return;
-      }
-
       if (settings.access_role_id) {
         const configuredRoleId = settings.access_role_id;
-        let accessRole;
+        let accessRole = guild.roles.cache.get(configuredRoleId) ?? null;
         try {
-          accessRole = await guild.roles.fetch(configuredRoleId, { force: true });
+          accessRole ??= await guild.roles.fetch(configuredRoleId);
         } catch (error) {
           if (!hasDiscordErrorCode(error, 10011)) {
             throw error;
@@ -971,6 +1079,26 @@ export class VoiceEngine {
         ...(bitrate ? { bitrate } : {}),
         permissionOverwrites
       } satisfies GuildChannelCreateOptions;
+
+      const activeCount = this.database.raw
+        .prepare('SELECT COUNT(*) AS count FROM active_temp_channels WHERE guild_id = ?')
+        .get(guild.id) as { count: number };
+      if (activeCount.count >= MAX_ACTIVE_TEMP_CHANNELS_PER_GUILD) {
+        this.log.warn('Temporary voice channel creation skipped because the guild cap was reached.', {
+          guildId: guild.id,
+          activeChannelCount: activeCount.count
+        });
+        return;
+      }
+      if (parent && parent.children.cache.size >= maxChannelsPerCategory) {
+        this.log.warn('Temporary voice channel creation skipped because the category is full.', {
+          guildId: guild.id,
+          categoryId: parent.id,
+          channelCount: parent.children.cache.size
+        });
+        return;
+      }
+
       let created;
       try {
         created = await guild.channels.create(createOptions);
@@ -1024,65 +1152,53 @@ export class VoiceEngine {
             );
 
           if (member.voice.channelId !== creatorChannel.id) {
-            await ensureBotChannelPermissions(createdChannel);
-            await createdChannel.delete('Temporary channel owner left before joining');
-            this.removeActiveRecord(createdChannel.id);
+            const cleaned = await this.rollbackCreatedChannel(
+              createdChannel,
+              'Temporary channel owner left before joining'
+            );
             this.forgetDeletedChannel(createdChannel.id);
             creationRollbackHandled = true;
+            if (!cleaned) {
+              throw new Error('Could not fully roll back a temporary channel after its owner left.');
+            }
             return;
           }
           await member.voice.setChannel(createdChannel, 'Created temporary voice channel');
         } catch (error) {
-          this.removeActiveRecord(createdChannel.id);
-          try {
-            await ensureBotChannelPermissions(createdChannel);
-            await createdChannel.delete('Clean up after temporary channel creation failure');
-          } catch (cleanupError) {
-            this.log.error('Failed to clean up a partially created temporary channel.', {
-              channelId: createdChannel.id,
-              error: cleanupError
-            });
-          }
+          await this.rollbackCreatedChannel(
+            createdChannel,
+            'Clean up after temporary channel creation failure'
+          );
           creationRollbackHandled = true;
           throw error;
         }
       });
 
       if (settings.voice_chat_interface_enabled === 1) {
-        try {
-          await this.sendFreshControlPanel(channel, settings);
-        } catch (error) {
-          this.log.error('Failed to post a control panel in a temporary voice channel.', {
-            channelId: channel.id,
-            guildId: guild.id,
-            error
-          });
-        }
+        this.runInBackground('Failed to post a control panel in a temporary voice channel.', () =>
+          this.sendFreshControlPanel(createdChannel, settings)
+        );
       }
 
       this.log.info('Created temporary voice channel.', {
-        channelId: channel.id,
+        channelId: createdChannel.id,
         guildId: guild.id,
         ownerId: member.id
       });
-      await logGuildActivity(this.database, guild, 'channelCreated', {
-        channelId: channel.id,
-        ownerId: member.id
-      }, this.log);
+      this.runInBackground('Failed to log temporary voice channel creation.', () =>
+        logGuildActivity(this.database, guild, 'channelCreated', {
+          channelId: createdChannel.id,
+          ownerId: member.id
+        }, this.log)
+      );
     } catch (error) {
       const failedChannel = channel;
       if (failedChannel && !creationRollbackHandled) {
         await this.withChannelMutation(failedChannel.id, async () => {
-          this.removeActiveRecord(failedChannel.id);
-          try {
-            await ensureBotChannelPermissions(failedChannel);
-            await failedChannel.delete('Clean up after temporary channel creation failure');
-          } catch (cleanupError) {
-            this.log.error('Failed to clean up a partially created temporary channel.', {
-              channelId: failedChannel.id,
-              error: cleanupError
-            });
-          }
+          await this.rollbackCreatedChannel(
+            failedChannel,
+            'Clean up after temporary channel creation failure'
+          );
         });
       }
       throw error;
@@ -1128,6 +1244,53 @@ export class VoiceEngine {
       consecutiveFailures: failures,
       error
     });
+  }
+
+  private async rollbackCreatedChannel(
+    channel: VoiceChannel,
+    reason: string
+  ): Promise<boolean> {
+    let succeeded = true;
+    try {
+      this.removeActiveRecord(channel.id);
+    } catch (error) {
+      succeeded = false;
+      this.log.error('Failed to remove a temporary channel record during creation rollback.', {
+        channelId: channel.id,
+        guildId: channel.guild.id,
+        error
+      });
+    }
+
+    try {
+      await ensureBotChannelPermissions(channel);
+      await channel.delete(reason);
+    } catch (error) {
+      succeeded = false;
+      this.log.error('Failed to delete a temporary channel during creation rollback.', {
+        channelId: channel.id,
+        guildId: channel.guild.id,
+        error
+      });
+    }
+    return succeeded;
+  }
+
+  private runInBackground(
+    message: string,
+    action: () => Promise<unknown>
+  ): void {
+    const task = Promise.resolve()
+      .then(action)
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        this.log.error(message, { error });
+      });
+    this.backgroundTasks.add(task);
+    void task.then(
+      () => this.backgroundTasks.delete(task),
+      () => this.backgroundTasks.delete(task)
+    );
   }
 
   private removeActiveRecord(channelId: string): void {

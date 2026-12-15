@@ -23,8 +23,15 @@ afterEach(() => {
 
 function createFixture(options: {
   accessRoleId?: string;
+  cachedAccessRole?: boolean;
   roleFetchError?: unknown;
   privacy?: 'public' | 'locked' | 'hidden';
+  categoryChannelCount?: number;
+  moveError?: unknown;
+  enablePanel?: boolean;
+  enableLog?: boolean;
+  panelSend?: () => Promise<unknown>;
+  activityLogSend?: () => Promise<unknown>;
   categoryOverwrites?: Array<{ id: string; type: OverwriteType; allow: bigint; deny: bigint }>;
 } = {}) {
   database = new BotDatabase(':memory:');
@@ -39,8 +46,10 @@ function createFixture(options: {
     access_role_id: options.accessRoleId ?? null
   });
   database.raw
-    .prepare('UPDATE guild_settings SET voice_chat_interface_enabled = 0 WHERE guild_id = ?')
-    .run('guild-1');
+    .prepare(
+      'UPDATE guild_settings SET voice_chat_interface_enabled = ?, log_channel_id = ? WHERE guild_id = ?'
+    )
+    .run(Number(options.enablePanel ?? false), options.enableLog ? 'log-1' : null, 'guild-1');
   if (options.privacy) {
     database.raw
       .prepare(
@@ -59,6 +68,9 @@ function createFixture(options: {
   const creatorChannelId = 'creator-1';
   const currentVoice = { channelId: creatorChannelId };
   const setVoiceChannel = vi.fn(async (channel: VoiceChannel | null) => {
+    if (options.moveError) {
+      throw options.moveError;
+    }
     currentVoice.channelId = channel?.id ?? '';
   });
   const member = {
@@ -81,6 +93,9 @@ function createFixture(options: {
     return fetchedRole;
   });
   const roleCache = new Map<string, { id: string; managed: boolean }>();
+  if (options.cachedAccessRole) {
+    roleCache.set(fetchedRole.id, fetchedRole);
+  }
   const createChannel = vi.fn(async (_createOptions: GuildChannelCreateOptions) => temporaryChannel);
   const categoryOverwrites = new Map(
     (options.categoryOverwrites ?? []).map((entry) => [
@@ -101,8 +116,18 @@ function createFixture(options: {
   const category = {
     id: 'category-1',
     type: ChannelType.GuildCategory,
-    permissionOverwrites: { cache: categoryOverwrites }
+    permissionOverwrites: { cache: categoryOverwrites },
+    children: {
+      cache: new Map(
+        Array.from({ length: options.categoryChannelCount ?? 0 }, (_, index) => [
+          `category-child-${index}`,
+          {}
+        ])
+      )
+    }
   };
+  const panelSend = vi.fn(options.panelSend ?? (async () => ({ id: 'panel-1' })));
+  const activityLogSend = vi.fn(options.activityLogSend ?? (async () => ({})));
   const creatorChannel = {
     id: creatorChannelId,
     type: ChannelType.GuildVoice,
@@ -116,19 +141,37 @@ function createFixture(options: {
     guild: undefined as unknown as Guild,
     client: { user: { id: 'bot-1' } },
     members: { size: 1 },
+    permissionOverwrites: {
+      cache: new Map([['bot-1', {
+        allow: {
+          has: (permission: bigint) =>
+            [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect,
+              PermissionFlagsBits.ManageChannels, PermissionFlagsBits.MoveMembers]
+              .includes(permission)
+        }
+      }]])
+    },
+    send: panelSend,
     delete: vi.fn().mockResolvedValue(undefined),
     setName: vi.fn().mockResolvedValue(undefined)
   } as unknown as VoiceChannel;
   const guild = {
     id: 'guild-1',
+    available: true,
     maximumBitrate: 96_000,
+    voiceStates: { cache: new Map() },
+    members: { cache: new Map([['owner-1', member]]) },
     roles: {
       everyone: { id: 'guild-1' },
       cache: roleCache,
       fetch: fetchRole
     },
     channels: {
-      cache: new Map([[creatorChannelId, creatorChannel], ['category-1', category]]),
+      cache: new Map([
+        [creatorChannelId, creatorChannel],
+        ['category-1', category],
+        ['log-1', { type: ChannelType.GuildText, send: activityLogSend }]
+      ]),
       create: createChannel
     }
   } as unknown as Guild;
@@ -137,12 +180,38 @@ function createFixture(options: {
 
   const engine = new VoiceEngine(database, new Logger('error', () => undefined));
   const triggerCreation = (): Promise<void> =>
-    engine.handleVoiceStateUpdate(
+    triggerCreationFor(member.id);
+  const triggerCreationFor = (memberId: string): Promise<void> => {
+    const joiningMember = memberId === member.id
+      ? member
+      : ({
+          id: memberId,
+          displayName: memberId,
+          user: { username: memberId, tag: `${memberId}#0001`, bot: false },
+          voice: { channelId: creatorChannelId, setChannel: vi.fn().mockResolvedValue(undefined) }
+        } as unknown as GuildMember);
+    return engine.handleVoiceStateUpdate(
       { guild, channelId: null, channel: null } as unknown as VoiceState,
       {
         guild,
         channelId: creatorChannelId,
         channel: creatorChannel,
+        member: joiningMember,
+        id: joiningMember.id
+      } as unknown as VoiceState
+    );
+  };
+  const triggerNormalJoin = (): Promise<void> =>
+    engine.handleVoiceStateUpdate(
+      { guild, channelId: null, channel: null } as unknown as VoiceState,
+      {
+        guild,
+        channelId: 'normal-voice',
+        channel: {
+          id: 'normal-voice',
+          type: ChannelType.GuildVoice,
+          guild
+        },
         member,
         id: member.id
       } as unknown as VoiceState
@@ -156,7 +225,11 @@ function createFixture(options: {
     createChannel,
     fetchRole,
     setVoiceChannel,
-    triggerCreation
+    panelSend,
+    activityLogSend,
+    triggerCreation,
+    triggerCreationFor,
+    triggerNormalJoin
   };
 }
 
@@ -212,7 +285,7 @@ describe('temporary channel creation safeguards', () => {
 
     await fixture.triggerCreation();
 
-    expect(fixture.fetchRole).toHaveBeenCalledWith('deleted-role', { force: true });
+    expect(fixture.fetchRole).toHaveBeenCalledWith('deleted-role');
     expect(fixture.createChannel).toHaveBeenCalledOnce();
     expect(
       database?.raw
@@ -306,6 +379,115 @@ describe('temporary channel creation safeguards', () => {
     await fixture.triggerCreation();
     await fixture.triggerCreation();
     expect(fixture.createChannel).toHaveBeenCalledOnce();
+  });
+
+  it('does not apply the creator cooldown when a member joins a normal voice channel', async () => {
+    const fixture = createFixture();
+
+    await fixture.triggerNormalJoin();
+    await fixture.triggerCreation();
+
+    expect(fixture.createChannel).toHaveBeenCalledOnce();
+  });
+
+  it('serializes competing joins against the guild capacity before creating', async () => {
+    const fixture = createFixture();
+    const insertActive = database?.raw.prepare(
+      `INSERT INTO active_temp_channels
+        (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+       VALUES (?, 'guild-1', 'creator-1', 'owner-1', ?)`
+    );
+    for (let index = 0; index < 49; index += 1) {
+      insertActive?.run(`active-${index}`, new Date().toISOString());
+    }
+
+    await Promise.all([
+      fixture.triggerCreation(),
+      fixture.triggerCreationFor('owner-2')
+    ]);
+
+    expect(fixture.createChannel).toHaveBeenCalledOnce();
+    expect(
+      database?.raw
+        .prepare('SELECT COUNT(*) AS count FROM active_temp_channels WHERE guild_id = ?')
+        .get('guild-1')
+    ).toEqual({ count: 50 });
+  });
+
+  it('skips creation when the configured parent category is full', async () => {
+    const fixture = createFixture({ categoryChannelCount: 50 });
+
+    await fixture.triggerCreation();
+
+    expect(fixture.createChannel).not.toHaveBeenCalled();
+  });
+
+  it('uses a cached access role without fetching it', async () => {
+    const fixture = createFixture({ accessRoleId: 'role-1', cachedAccessRole: true });
+
+    await fixture.triggerCreation();
+
+    expect(fixture.fetchRole).not.toHaveBeenCalled();
+    expect(fixture.createChannel).toHaveBeenCalledOnce();
+  });
+
+  it('does not wait for secondary panel and activity-log sends to finish', async () => {
+    let finishPanel!: (value: unknown) => void;
+    let finishLog!: (value: unknown) => void;
+    const panelGate = new Promise<unknown>((resolve) => {
+      finishPanel = resolve;
+    });
+    const logGate = new Promise<unknown>((resolve) => {
+      finishLog = resolve;
+    });
+    const fixture = createFixture({
+      enablePanel: true,
+      enableLog: true,
+      panelSend: () => panelGate,
+      activityLogSend: () => logGate
+    });
+
+    await fixture.triggerCreation();
+    await vi.waitFor(() => {
+      expect(fixture.panelSend).toHaveBeenCalledOnce();
+      expect(fixture.activityLogSend).toHaveBeenCalledOnce();
+    });
+
+    finishPanel({ id: 'panel-1' });
+    finishLog({});
+    await fixture.engine.waitForIdle();
+  });
+
+  it('attempts channel deletion even when creation rollback cannot delete the DB row', async () => {
+    const fixture = createFixture({ moveError: new Error('voice move failed') });
+    database?.raw.exec(
+      `CREATE TRIGGER reject_active_record_delete
+       BEFORE DELETE ON active_temp_channels
+       BEGIN SELECT RAISE(FAIL, 'database cleanup failed'); END;`
+    );
+
+    await expect(fixture.triggerCreation()).rejects.toThrow('voice move failed');
+
+    expect(fixture.temporaryChannel.delete).toHaveBeenCalledOnce();
+    expect(
+      database?.raw
+        .prepare('SELECT channel_id FROM active_temp_channels WHERE channel_id = ?')
+        .get('temp-1')
+    ).toEqual({ channel_id: 'temp-1' });
+  });
+
+  it('serves a member already present in a configured creator channel', async () => {
+    const fixture = createFixture();
+    fixture.guild.voiceStates.cache.set(fixture.member.id, {
+      id: fixture.member.id,
+      channelId: 'creator-1',
+      member: fixture.member
+    });
+
+    await fixture.engine.serveExistingCreatorOccupants([fixture.guild]);
+
+    expect(fixture.createChannel).toHaveBeenCalledOnce();
+    expect(fixture.setVoiceChannel).toHaveBeenCalledOnce();
   });
 
   it('enforces the per-guild active-channel cap', async () => {

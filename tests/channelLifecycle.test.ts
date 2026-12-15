@@ -117,7 +117,7 @@ describe('channel lifecycle cleanup', () => {
         .prepare('SELECT log_channel_id FROM guild_settings WHERE guild_id = ?')
         .get('guild-1')
     ).toEqual({ log_channel_id: null });
-    stop();
+    await stop();
   });
 
   it('removes all records for a deleted guild without affecting another guild', async () => {
@@ -143,7 +143,7 @@ describe('channel lifecycle cleanup', () => {
 
     const client = new EventEmitter() as unknown as Client;
     const engine = new VoiceEngine(database, new Logger('error', () => undefined));
-    registerChannelLifecycle(client, database, engine);
+    const stop = registerChannelLifecycle(client, database, engine);
 
     client.emit(Events.GuildDelete, { id: 'guild-1' } as Guild);
 
@@ -174,5 +174,6 @@ describe('channel lifecycle cleanup', () => {
         .prepare('SELECT guild_id FROM user_creator_presets ORDER BY guild_id')
         .all()
     ).toEqual([{ guild_id: 'guild-2' }]);
+    await stop();
   });
 });

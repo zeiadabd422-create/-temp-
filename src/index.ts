@@ -10,33 +10,41 @@ import { VoiceEngine } from './services/voiceEngine';
 export function createShutdownHandler(
   client: ReturnType<typeof createDiscordClient>,
   database: BotDatabase,
-  stopHandlers: Array<() => void>,
+  stopHandlers: Array<() => void | Promise<void>>,
   log: Logger
-): () => void {
-  let isShutdown = false;
+): () => Promise<void> {
+  let shutdownTask: Promise<void> | undefined;
   return () => {
-    if (isShutdown) {
-      return;
+    if (shutdownTask) {
+      return shutdownTask;
     }
-    isShutdown = true;
 
-    for (const stopHandler of stopHandlers) {
-      try {
-        stopHandler();
-      } catch (error) {
-        log.error('Failed to stop an application handler during shutdown.', { error });
+    shutdownTask = (async () => {
+      const stopTasks: Promise<void>[] = [];
+      for (const stopHandler of stopHandlers) {
+        try {
+          stopTasks.push(
+            Promise.resolve(stopHandler()).catch((error: unknown) => {
+              log.error('Failed to stop an application handler during shutdown.', { error });
+            })
+          );
+        } catch (error) {
+          log.error('Failed to stop an application handler during shutdown.', { error });
+        }
       }
-    }
-    try {
-      client.destroy();
-    } catch (error) {
-      log.error('Failed to destroy the Discord client during shutdown.', { error });
-    }
-    try {
-      database.close();
-    } catch (error) {
-      log.error('Failed to close SQLite during shutdown.', { error });
-    }
+      await Promise.all(stopTasks);
+      try {
+        client.destroy();
+      } catch (error) {
+        log.error('Failed to destroy the Discord client during shutdown.', { error });
+      }
+      try {
+        database.close();
+      } catch (error) {
+        log.error('Failed to close SQLite during shutdown.', { error });
+      }
+    })();
+    return shutdownTask;
   };
 }
 
@@ -68,7 +76,7 @@ export async function start(): Promise<void> {
     voiceEngine,
     logger
   );
-  registerInteractionCreate(client, database, voiceEngine, logger);
+  const stopInteractions = registerInteractionCreate(client, database, voiceEngine, logger);
   client.once('ready', (readyClient) => {
     logger.info('Discord client is ready.', {
       botUserId: readyClient.user.id
@@ -82,12 +90,11 @@ export async function start(): Promise<void> {
   const shutdown = createShutdownHandler(
     client,
     database,
-    [stopVoiceStateUpdates, stopChannelLifecycle],
+    [stopVoiceStateUpdates, stopChannelLifecycle, stopInteractions],
     logger
   );
   const handleSignal = (): void => {
-    shutdown();
-    stopUnhandledRejectionHandler();
+    void shutdown().finally(stopUnhandledRejectionHandler);
   };
   process.once('SIGINT', handleSignal);
   process.once('SIGTERM', handleSignal);
@@ -97,8 +104,8 @@ export async function start(): Promise<void> {
   } catch (error) {
     process.off('SIGINT', handleSignal);
     process.off('SIGTERM', handleSignal);
+    await shutdown();
     stopUnhandledRejectionHandler();
-    shutdown();
     throw error;
   }
 }

@@ -623,9 +623,14 @@ export function registerInteractionCreate(
   database: BotDatabase,
   engine: VoiceEngine,
   log: Logger = defaultLogger
-): void {
-  client.on(Events.InteractionCreate, (interaction) => {
-    void dispatchInteraction(interaction, database, engine, log).catch(async (error: unknown) => {
+): () => Promise<void> {
+  let stopping = false;
+  const pendingTasks = new Set<Promise<void>>();
+  const onInteractionCreate = (interaction: Interaction): void => {
+    if (stopping) {
+      return;
+    }
+    const task = dispatchInteraction(interaction, database, engine, log).catch(async (error: unknown) => {
       log.error('Interaction handling failed.', {
         interactionId: interaction.id,
         guildId: interaction.guildId,
@@ -643,5 +648,16 @@ export function registerInteractionCreate(
         }
       }
     });
-  });
+    pendingTasks.add(task);
+    void task.then(
+      () => pendingTasks.delete(task),
+      () => pendingTasks.delete(task)
+    );
+  };
+  client.on(Events.InteractionCreate, onInteractionCreate);
+  return async () => {
+    stopping = true;
+    client.off(Events.InteractionCreate, onInteractionCreate);
+    await Promise.all([...pendingTasks]);
+  };
 }

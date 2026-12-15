@@ -13,14 +13,22 @@ export function registerChannelLifecycle(
   database: BotDatabase,
   engine: VoiceEngine,
   log: Logger = defaultLogger
-): () => void {
+): () => Promise<void> {
+  const pendingTasks = new Set<Promise<void>>();
+  const track = (task: Promise<void>): void => {
+    pendingTasks.add(task);
+    void task.then(
+      () => pendingTasks.delete(task),
+      () => pendingTasks.delete(task)
+    );
+  };
   const onChannelDelete = (
     channel: DMChannel | NonThreadGuildBasedChannel
   ): void => {
     if (channel.isDMBased()) {
       return;
     }
-    void engine
+    const task = engine
       .withChannelMutation(channel.id, async () => {
         database.raw.transaction(() => {
           database.raw
@@ -61,10 +69,11 @@ export function registerChannelLifecycle(
           error
         });
       });
+    track(task);
   };
 
   const onGuildDelete = (guild: { id: string }): void => {
-    void (async () => {
+    const task = (async () => {
       const activeChannelIds = database.raw
         .prepare('SELECT channel_id FROM active_temp_channels WHERE guild_id = ?')
         .all(guild.id) as Array<{ channel_id: string }>;
@@ -96,12 +105,14 @@ export function registerChannelLifecycle(
         error
       });
     });
+    track(task);
   };
 
   client.on(Events.ChannelDelete, onChannelDelete);
   client.on(Events.GuildDelete, onGuildDelete);
-  return () => {
+  return async () => {
     client.off(Events.ChannelDelete, onChannelDelete);
     client.off(Events.GuildDelete, onGuildDelete);
+    await Promise.all([...pendingTasks]);
   };
 }

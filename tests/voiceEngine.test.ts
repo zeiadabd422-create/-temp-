@@ -340,6 +340,67 @@ describe('voice engine helpers', () => {
     expect(isWithinCreationGraceWindow('2020-01-01T00:00:00.000Z')).toBe(false);
   });
 
+  it('purges all persisted guild records when a guild is absent during reconciliation', async () => {
+    database = new BotDatabase(':memory:');
+    for (const guildId of ['departed', 'present']) {
+      database.updateGuildConfiguration(guildId, { default_locale: 'en' });
+      database.createCreatorChannel({
+        channel_id: `creator-${guildId}`,
+        guild_id: guildId,
+        category_id: null,
+        default_name: 'Room',
+        default_limit: 0
+      });
+      database.raw
+        .prepare(
+          `INSERT INTO active_temp_channels
+            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
+           VALUES (?, ?, ?, 'owner-1', ?)`
+        )
+        .run(
+          `temp-${guildId}`,
+          guildId,
+          `creator-${guildId}`,
+          new Date().toISOString()
+        );
+      database.raw
+        .prepare(
+          `INSERT INTO user_creator_presets
+            (user_id, guild_id, creator_channel_id, updated_at_utc)
+           VALUES ('user-1', ?, ?, ?)`
+        )
+        .run(guildId, `creator-${guildId}`, new Date().toISOString());
+    }
+
+    const presentGuild = {
+      id: 'present',
+      available: true,
+      voiceStates: { cache: new Map() },
+      members: { cache: new Map() },
+      channels: {
+        cache: new Map(),
+        fetch: vi.fn().mockResolvedValue(null)
+      }
+    } as unknown as Guild;
+    const engine = new VoiceEngine(database, new Logger('error', () => undefined));
+
+    await engine.reconcileOnReady([presentGuild]);
+
+    for (const table of [
+      'active_temp_channels',
+      'creator_channels',
+      'user_creator_presets',
+      'guild_settings'
+    ]) {
+      expect(
+        database.raw.prepare(`SELECT guild_id FROM ${table} WHERE guild_id = ?`).get('departed')
+      ).toBeUndefined();
+      expect(
+        database.raw.prepare(`SELECT guild_id FROM ${table} WHERE guild_id = ?`).get('present')
+      ).toBeDefined();
+    }
+  });
+
   it.each([
     ['public', null, [['guild-1', { ViewChannel: null, Connect: null }]]],
     [

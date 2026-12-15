@@ -9,7 +9,7 @@ import {
 } from '../src/index';
 
 describe('process lifecycle', () => {
-  it('stops handlers, destroys Discord, and closes SQLite exactly once', () => {
+  it('waits for handlers to drain before destroying Discord and closing SQLite', async () => {
     const database = new BotDatabase(':memory:');
     const order: string[] = [];
     const originalClose = database.close.bind(database);
@@ -20,7 +20,10 @@ describe('process lifecycle', () => {
     const client = {
       destroy: vi.fn(() => order.push('client'))
     } as unknown as Client;
-    const stopHandler = vi.fn(() => order.push('sweeper'));
+    const stopHandler = vi.fn(async () => {
+      await Promise.resolve();
+      order.push('sweeper');
+    });
     const shutdown = createShutdownHandler(
       client as ReturnType<typeof import('../src/discord/client').createDiscordClient>,
       database,
@@ -28,8 +31,11 @@ describe('process lifecycle', () => {
       new Logger('error', () => undefined)
     );
 
-    shutdown();
-    shutdown();
+    const firstShutdown = shutdown();
+    const secondShutdown = shutdown();
+    expect(secondShutdown).toBe(firstShutdown);
+    expect(order).toEqual([]);
+    await firstShutdown;
 
     expect(order).toEqual(['sweeper', 'client', 'database']);
     expect(stopHandler).toHaveBeenCalledOnce();
