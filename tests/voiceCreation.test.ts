@@ -25,6 +25,7 @@ function createFixture(options: {
   accessRoleId?: string;
   roleFetchError?: unknown;
   privacy?: 'public' | 'locked' | 'hidden';
+  categoryOverwrites?: Array<{ id: string; type: OverwriteType; allow: bigint; deny: bigint }>;
 } = {}) {
   database = new BotDatabase(':memory:');
   database.createCreatorChannel({
@@ -81,12 +82,33 @@ function createFixture(options: {
   });
   const roleCache = new Map<string, { id: string; managed: boolean }>();
   const createChannel = vi.fn(async (_createOptions: GuildChannelCreateOptions) => temporaryChannel);
+  const categoryOverwrites = new Map(
+    (options.categoryOverwrites ?? []).map((entry) => [
+      entry.id,
+      {
+        ...entry,
+        allow: {
+          bitfield: entry.allow,
+          has: (permission: bigint) => (entry.allow & permission) !== 0n
+        },
+        deny: {
+          bitfield: entry.deny,
+          has: (permission: bigint) => (entry.deny & permission) !== 0n
+        }
+      }
+    ])
+  );
+  const category = {
+    id: 'category-1',
+    type: ChannelType.GuildCategory,
+    permissionOverwrites: { cache: categoryOverwrites }
+  };
   const creatorChannel = {
     id: creatorChannelId,
     type: ChannelType.GuildVoice,
     guild: undefined as unknown as Guild,
     client: { user: { id: 'bot-1' } },
-    parent: null
+    parent: category
   } as unknown as VoiceChannel;
   const temporaryChannel = {
     id: 'temp-1',
@@ -106,7 +128,7 @@ function createFixture(options: {
       fetch: fetchRole
     },
     channels: {
-      cache: new Map([[creatorChannelId, creatorChannel]]),
+      cache: new Map([[creatorChannelId, creatorChannel], ['category-1', category]]),
       create: createChannel
     }
   } as unknown as Guild;
@@ -215,6 +237,68 @@ describe('temporary channel creation safeguards', () => {
         .prepare('SELECT access_role_id FROM guild_settings WHERE guild_id = ?')
         .get('guild-1')
     ).toEqual({ access_role_id: null });
+  });
+
+  it('clones full parent category overwrites before applying owner and bot layers', async () => {
+    const fixture = createFixture({
+      categoryOverwrites: [
+        {
+          id: 'guild-1',
+          type: OverwriteType.Role,
+          allow: PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages,
+          deny: PermissionFlagsBits.Connect
+        },
+        {
+          id: 'category-role',
+          type: OverwriteType.Role,
+          allow: PermissionFlagsBits.Connect,
+          deny: PermissionFlagsBits.ManageChannels
+        }
+      ]
+    });
+
+    await fixture.triggerCreation();
+
+    const overwrites = fixture.createChannel.mock.calls[0]?.[0]
+      .permissionOverwrites as Array<{
+        id: string;
+        type: OverwriteType;
+        allow: bigint;
+        deny: bigint;
+      }>;
+    const categoryRole = overwrites.find(({ id }) => id === 'category-role');
+    const everyone = overwrites.find(({ id }) => id === 'guild-1');
+    expect(categoryRole).toMatchObject({
+      type: OverwriteType.Role,
+      allow: PermissionFlagsBits.Connect,
+      deny: PermissionFlagsBits.ManageChannels
+    });
+    expect((everyone?.allow ?? 0n) & PermissionFlagsBits.SendMessages).toBe(
+      PermissionFlagsBits.SendMessages
+    );
+    expect((everyone?.deny ?? 0n) & PermissionFlagsBits.Connect).toBe(
+      PermissionFlagsBits.Connect
+    );
+  });
+
+  it('keeps everyone hidden from locked channels when an access role is configured', async () => {
+    const fixture = createFixture({ accessRoleId: 'role-1', privacy: 'locked' });
+
+    await fixture.triggerCreation();
+
+    const overwrites = fixture.createChannel.mock.calls[0]?.[0]
+      .permissionOverwrites as Array<{ id: string; allow: bigint; deny: bigint }>;
+    const everyone = overwrites.find(({ id }) => id === 'guild-1');
+    const accessRole = overwrites.find(({ id }) => id === 'role-1');
+    expect((everyone?.deny ?? 0n) & PermissionFlagsBits.ViewChannel).toBe(
+      PermissionFlagsBits.ViewChannel
+    );
+    expect((accessRole?.allow ?? 0n) & PermissionFlagsBits.ViewChannel).toBe(
+      PermissionFlagsBits.ViewChannel
+    );
+    expect((accessRole?.deny ?? 0n) & PermissionFlagsBits.Connect).toBe(
+      PermissionFlagsBits.Connect
+    );
   });
 
   it('applies a per-user creation cooldown', async () => {

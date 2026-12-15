@@ -27,6 +27,8 @@ import { executeSetupCommand } from '../commands/setup';
 import { executeVoiceCommand } from '../commands/voice';
 import {
   applyChannelPrivacy,
+  ensureBotChannelPermissions,
+  isHumanVoiceOccupant,
   loadActiveTempChannel,
   loadGuildSettings,
   removeMemberBlock,
@@ -108,7 +110,7 @@ async function resolveContext(
   const locale = getLocale(settings.default_locale);
 
   if (claim) {
-    if (channel.members.has(active.owner_id)) {
+    if (isHumanVoiceOccupant(guild, channel.id, active.owner_id)) {
       return { error: 'claimUnavailable' };
     }
   } else if (active.owner_id !== member.id) {
@@ -406,7 +408,7 @@ async function handlePrivacySelection(
       context.active.creator_channel_id,
       changes
     );
-  });
+  }, context.active.owner_id);
   await sendSuccess(interaction, localized(context.locale, 'privacySaved'));
 }
 
@@ -481,7 +483,7 @@ async function handleUserSelection(
     return;
   }
 
-  const isInChannel = context.channel.members.has(targetId);
+  const isInChannel = isHumanVoiceOccupant(context.guild, context.channel.id, targetId);
   if ((action === 'kick' || action === 'transfer') && !isInChannel) {
     await sendError(interaction, localized(context.locale, 'targetNotInChannel'));
     return;
@@ -495,12 +497,13 @@ async function handleUserSelection(
 
   switch (action) {
     case 'trust':
-      await engine.withChannelMutation(context.channel.id, () =>
-        context.channel.permissionOverwrites.edit(target, {
+      await engine.withChannelMutation(context.channel.id, async () => {
+        await ensureBotChannelPermissions(context.channel);
+        await context.channel.permissionOverwrites.edit(target, {
           ViewChannel: true,
           Connect: true
-        })
-      );
+        });
+      });
       await sendSuccess(interaction, localized(context.locale, 'trustSaved'));
       return;
     case 'untrust':
@@ -511,6 +514,7 @@ async function handleUserSelection(
       return;
     case 'block':
       await engine.withChannelMutation(context.channel.id, async () => {
+        await ensureBotChannelPermissions(context.channel);
         await context.channel.permissionOverwrites.edit(target, {
           ViewChannel: false,
           Connect: false

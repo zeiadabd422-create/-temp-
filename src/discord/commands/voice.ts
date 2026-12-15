@@ -18,6 +18,8 @@ import { BotDatabase } from '../../database/db';
 import { logGuildActivity } from '../../services/activityLogger';
 import {
   applyChannelPrivacy,
+  ensureBotChannelPermissions,
+  isHumanVoiceOccupant,
   loadActiveTempChannel,
   loadGuildSettings,
   removeMemberBlock,
@@ -200,7 +202,7 @@ async function resolveVoiceContext(
     return { error: 'notConfigured' };
   }
   if (action === 'claim') {
-    if (channel.members.has(active.owner_id)) {
+    if (isHumanVoiceOccupant(guild, channel.id, active.owner_id)) {
       return { error: 'claimUnavailable' };
     }
   } else if (active.owner_id !== member.id) {
@@ -310,7 +312,10 @@ export async function executeVoiceCommand(
     target =
       guild.members.cache.get(targetUser.id) ??
       (await guild.members.fetch(targetUser.id));
-    if ((action === 'kick' || action === 'transfer') && !channel.members.has(target.id)) {
+    if (
+      (action === 'kick' || action === 'transfer') &&
+      !isHumanVoiceOccupant(guild, channel.id, target.id)
+    ) {
       await replyError(interaction, locale, 'targetNotInChannel');
       return;
     }
@@ -349,7 +354,7 @@ export async function executeVoiceCommand(
         is_locked: Number(privacy === 'locked'),
         is_hidden: Number(privacy === 'hidden')
       });
-    });
+    }, active.owner_id);
     await interaction.editReply({ content: t(locale, 'privacySaved') });
     return;
   }
@@ -377,9 +382,10 @@ export async function executeVoiceCommand(
     return;
   }
   if (action === 'trust' && target) {
-    await engine.withChannelMutation(channel.id, () =>
-      channel.permissionOverwrites.edit(target, { ViewChannel: true, Connect: true })
-    );
+    await engine.withChannelMutation(channel.id, async () => {
+      await ensureBotChannelPermissions(channel);
+      await channel.permissionOverwrites.edit(target, { ViewChannel: true, Connect: true });
+    });
     await interaction.editReply({ content: t(locale, 'trustSaved') });
     return;
   }
@@ -390,6 +396,7 @@ export async function executeVoiceCommand(
   }
   if (action === 'block' && target) {
     await engine.withChannelMutation(channel.id, async () => {
+      await ensureBotChannelPermissions(channel);
       await channel.permissionOverwrites.edit(target, { ViewChannel: false, Connect: false });
       if (target.voice.channelId === channel.id) {
         await target.voice.setChannel(null, 'Blocked from temporary voice channel');

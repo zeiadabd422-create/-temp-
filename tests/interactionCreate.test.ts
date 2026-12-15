@@ -116,7 +116,9 @@ describe('chat control button', () => {
   });
 
   describe('user selection safety', () => {
-    it('rejects selecting the bot itself before fetching or changing permissions', async () => {
+    it.each(['block', 'untrust', 'unblock', 'kick', 'transfer'])(
+      'rejects selecting the bot itself for %s before fetching or changing permissions',
+      async (action) => {
       database = new BotDatabase(':memory:');
       database.raw
         .prepare(
@@ -157,7 +159,7 @@ describe('chat control button', () => {
         guild,
         client,
         user: { id: 'owner-1' },
-        customId: 'tv:block:temp-1',
+        customId: `tv:${action}:temp-1`,
         values: ['bot-1'],
         get deferred() {
           return deferred;
@@ -185,6 +187,7 @@ describe('chat control button', () => {
 
       expect(fetchMember).not.toHaveBeenCalled();
       expect(channel.permissionOverwrites.edit).not.toHaveBeenCalled();
-    });
+      }
+    );
   });
 });

@@ -90,7 +90,9 @@ describe('voice command validation', () => {
     expect(isVoiceRegion('not-a-region')).toBe(false);
   });
 
-  it('rejects the bot itself as a moderation target', async () => {
+  it.each(['block', 'untrust', 'unblock', 'kick', 'transfer'])(
+    'rejects the bot itself as a %s target',
+    async (action) => {
     const database = new BotDatabase(':memory:');
     try {
       database.raw
@@ -130,7 +132,7 @@ describe('voice command validation', () => {
         user: { id: 'owner-1' },
         client: { user: { id: 'bot-1' } },
         options: {
-          getSubcommand: () => 'block',
+          getSubcommand: () => action,
           getUser: () => ({ id: 'bot-1' })
         },
         get deferred() {
@@ -150,7 +152,8 @@ describe('voice command validation', () => {
 
       expect(editReply).toHaveBeenCalledWith({
         content: 'The bot cannot be targeted for this action.'
-      });
+        }
+      );
       expect(fetchMember).not.toHaveBeenCalled();
       expect(channel.permissionOverwrites.edit).not.toHaveBeenCalled();
     } finally {
