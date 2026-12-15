@@ -5,20 +5,20 @@ import { panelCommand } from './commands/panel';
 import { settingsCommand } from './commands/settings';
 import { setupCommand } from './commands/setup';
 import { creatorCommand } from './commands/creator';
-import { voiceCommand } from './commands/voice';
+
+export const applicationCommands = [
+  setupCommand,
+  panelCommand,
+  settingsCommand,
+  creatorCommand
+] as const;
 
 export async function deployCommands(): Promise<void> {
   const env = loadEnv();
   const rest = new REST({ version: '10' }).setToken(env.discordToken);
 
   await rest.put(Routes.applicationCommands(env.discordClientId), {
-    body: [
-      setupCommand.toJSON(),
-      panelCommand.toJSON(),
-      voiceCommand.toJSON(),
-      settingsCommand.toJSON(),
-      creatorCommand.toJSON()
-    ]
+    body: applicationCommands.map((command) => command.toJSON())
   });
   logger.info('Application commands deployed.');
 }

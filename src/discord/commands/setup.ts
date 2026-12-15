@@ -22,7 +22,7 @@ export const setupCommand = new SlashCommandBuilder()
       .setRequired(false)
       .addChoices(
         { name: 'English', value: 'en' },
-        { name: 'العربية', value: 'ar' }
+        { name: 'Arabic', value: 'ar' }
       )
   )
   .addStringOption((option) =>

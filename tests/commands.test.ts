@@ -7,44 +7,64 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import { Logger } from '../src/core/logger';
 import {
-  getVoicePresetLimit,
   isValidVoiceLimit,
   normalizeArabicIndicDigits,
   normalizeVoiceName
 } from '../src/core/voice';
+import { t, type TranslationKey } from '../src/core/i18n';
 import { isVoiceRegion } from '../src/core/voiceRegions';
 import { BotDatabase } from '../src/database/db';
 import { creatorCommand, executeCreatorCommand } from '../src/discord/commands/creator';
 import { executePanelCommand, panelCommand } from '../src/discord/commands/panel';
-import { executeSetupCommand } from '../src/discord/commands/setup';
+import { executeSetupCommand, setupCommand } from '../src/discord/commands/setup';
 import {
   settingsCommand,
   executeSettingsCommand,
   validateAccessRole,
   validateCreatorDefaults
 } from '../src/discord/commands/settings';
-import { executeVoiceCommand, voiceCommand } from '../src/discord/commands/voice';
-import { VoiceEngine } from '../src/services/voiceEngine';
+import { applicationCommands } from '../src/discord/deploy-commands';
 
 describe('slash command definitions', () => {
-  it('exposes all required voice actions and quick presets', () => {
-    const data = voiceCommand.toJSON();
-    expect(data.name).toBe('voice');
-    expect(data.options.map((option) => option.name)).toEqual([
-      'name',
-      'limit',
-      'privacy',
-      'trust',
-      'untrust',
-      'block',
-      'unblock',
-      'kick',
-      'claim',
-      'transfer',
-      'region',
-      'delete',
-      'preset'
-    ]);
+  const arabicDescriptionKeys = [
+    'setupDescription',
+    'setupLanguageDescription',
+    'setupColorDescription',
+    'creatorCommandDescription',
+    'creatorAddDescription',
+    'creatorNameOption',
+    'creatorLimitOption',
+    'creatorCategoryOption',
+    'panelCommandDescription',
+    'panelColorDescription',
+    'panelColorOptionDescription',
+    'panelTextDescription',
+    'panelTitleOptionDescription',
+    'panelDescriptionOptionDescription',
+    'panelImageDescription',
+    'panelMediaUrlDescription',
+    'panelThumbnailDescription',
+    'panelResetDescription',
+    'settingsCommandDescription',
+    'settingsGuildDescription',
+    'settingsCreatorDescription',
+    'settingsLocaleOption',
+    'settingsRenameOption',
+    'settingsRecoverOption',
+    'settingsSyncOption',
+    'settingsAccessRoleOption',
+    'settingsClearRoleOption',
+    'settingsLogChannelOption',
+    'settingsClearLogChannelOption',
+    'settingsCreatorLimitOption',
+    'settingsCreatorNameOption'
+  ] as const satisfies readonly TranslationKey[];
+
+  it('restricts setup to guild managers and exposes optional setup choices', () => {
+    const data = setupCommand.toJSON();
+    expect(data.default_member_permissions).toBe(String(PermissionFlagsBits.ManageGuild));
+    expect(data.options.map((option) => option.name)).toEqual(['language', 'color']);
+    expect(data.options.every((option) => !option.required)).toBe(true);
   });
 
   it('restricts settings to guild managers and exposes guild and creator settings', () => {
@@ -75,9 +95,53 @@ describe('slash command definitions', () => {
       'reset'
     ]);
   });
+
+  it('registers only the four administrative commands with valid descriptions and localizations', () => {
+    const commands = applicationCommands.map((command) => command.toJSON());
+    expect(commands.map(({ name }) => name).sort()).toEqual([
+      'creator',
+      'panel',
+      'settings',
+      'setup'
+    ]);
+
+    for (const command of commands) {
+      expectDescription(command.description, command.description_localizations);
+      for (const option of command.options ?? []) {
+        expectDescription(option.description, option.description_localizations);
+        for (const nestedOption of option.options ?? []) {
+          expectDescription(nestedOption.description, nestedOption.description_localizations);
+          for (const choice of nestedOption.choices ?? []) {
+            expectDescription(choice.name, choice.name_localizations);
+          }
+        }
+        for (const choice of option.choices ?? []) {
+          expectDescription(choice.name, choice.name_localizations);
+        }
+      }
+    }
+
+    for (const key of arabicDescriptionKeys) {
+      expectDescription(t('ar', key));
+    }
+  });
 });
 
-describe('voice command validation', () => {
+function expectDescription(
+  description: string,
+  localizations?: object | null
+): void {
+  expect(description.length).toBeGreaterThanOrEqual(1);
+  expect(description.length).toBeLessThanOrEqual(100);
+  for (const localization of Object.values(localizations ?? {})) {
+    if (typeof localization === 'string') {
+      expect(localization.length).toBeGreaterThanOrEqual(1);
+      expect(localization.length).toBeLessThanOrEqual(100);
+    }
+  }
+}
+
+describe('voice input validation', () => {
   it('normalizes names and enforces the supported user limit', () => {
     expect(normalizeVoiceName('  Game room  ')).toBe('Game room');
     expect(normalizeVoiceName('   ')).toBeUndefined();
@@ -362,84 +426,9 @@ describe('voice command validation', () => {
     });
   });
 
-  it('maps quick presets to their exact channel limits', () => {
-    expect(getVoicePresetLimit('duo')).toBe(2);
-    expect(getVoicePresetLimit('squad')).toBe(4);
-    expect(getVoicePresetLimit('unlimited')).toBe(0);
-    expect(getVoicePresetLimit('other')).toBeUndefined();
+  it('validates voice region values', () => {
     expect(isVoiceRegion('us-east')).toBe(true);
     expect(isVoiceRegion('not-a-region')).toBe(false);
-  });
-
-  it.each(['block', 'untrust', 'unblock', 'kick', 'transfer'])(
-    'rejects the bot itself as a %s target',
-    async (action) => {
-    const database = new BotDatabase(':memory:');
-    try {
-      database.raw
-        .prepare(
-          `INSERT INTO guild_settings (guild_id, updated_at_utc)
-           VALUES ('guild-1', '2026-01-01T00:00:00.000Z')`
-        )
-        .run();
-      database.raw
-        .prepare(
-          `INSERT INTO active_temp_channels
-            (channel_id, guild_id, creator_channel_id, owner_id, created_at_utc)
-           VALUES ('temp-1', 'guild-1', 'creator-1', 'owner-1', '2026-01-01T00:00:00.000Z')`
-        )
-        .run();
-
-      const owner = { id: 'owner-1', voice: { channelId: 'temp-1' } };
-      const channel = {
-        id: 'temp-1',
-        type: 2,
-        members: new Map(),
-        permissionOverwrites: { edit: vi.fn(), delete: vi.fn() }
-      };
-      const fetchMember = vi.fn();
-      const guild = {
-        id: 'guild-1',
-        members: {
-          cache: new Map([['owner-1', owner]]),
-          fetch: fetchMember
-        },
-        channels: { cache: new Map([['temp-1', channel]]) }
-      };
-      let deferred = false;
-      const editReply = vi.fn();
-      const interaction = {
-        guild,
-        user: { id: 'owner-1' },
-        client: { user: { id: 'bot-1' } },
-        options: {
-          getSubcommand: () => action,
-          getUser: () => ({ id: 'bot-1' })
-        },
-        get deferred() {
-          return deferred;
-        },
-        deferReply: vi.fn(async () => {
-          deferred = true;
-        }),
-        editReply
-      } as unknown as ChatInputCommandInteraction;
-
-      await executeVoiceCommand(
-        interaction,
-        database,
-        new VoiceEngine(database, new Logger('error', () => undefined))
-      );
-
-      expect(editReply).toHaveBeenCalledWith({
-        content: 'The bot cannot be targeted for this action.'
-        }
-      );
-      expect(fetchMember).not.toHaveBeenCalled();
-      expect(channel.permissionOverwrites.edit).not.toHaveBeenCalled();
-    } finally {
-      database.close();
-    }
   });
 });
 

@@ -25,7 +25,6 @@ import { executePanelCommand } from '../commands/panel';
 import { executeCreatorCommand } from '../commands/creator';
 import { executeSettingsCommand } from '../commands/settings';
 import { executeSetupCommand } from '../commands/setup';
-import { executeVoiceCommand } from '../commands/voice';
 import {
   applyChannelPrivacy,
   ensureBotChannelPermissions,
@@ -599,8 +598,6 @@ async function dispatchInteraction(
       await executeSetupCommand(interaction, database, log);
     } else if (interaction.commandName === 'panel') {
       await executePanelCommand(interaction, database);
-    } else if (interaction.commandName === 'voice') {
-      await executeVoiceCommand(interaction, database, engine);
     } else if (interaction.commandName === 'settings') {
       await executeSettingsCommand(interaction, database);
     } else if (interaction.commandName === 'creator') {
